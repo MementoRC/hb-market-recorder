@@ -27,7 +27,11 @@ platforms = ["linux-64", "osx-arm64", "osx-64", "win-64"]
 [tool.pixi.dependencies]
 python = ">=3.12,<3.13"
 
+[tool.pixi.pypi-dependencies]
+hb-market-recorder = { path = ".", editable = true }
+
 [tool.pixi.feature.dev.dependencies]
+hatchling = ">=1.18"
 pytest = ">=9.0.3"
 pytest-asyncio = ">=0.21.0"
 pytest-cov = ">=7.1.0"

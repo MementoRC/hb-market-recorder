@@ -32,6 +32,10 @@ pixi run hb-market-recorder --version
 
 ## Running as a systemd user service
 
+**Not runnable yet:** `record` is a stub that exits 2, so with the unit's `Restart=on-failure` the
+service would restart every 10 seconds without recording anything. Do not enable the unit until
+`record` has a long-running implementation. The setup below is the intended deployment.
+
 The recorder runs as its own service, never under the hummingbot rebuild cron. A user unit template
 is in `deploy/systemd/hb-market-recorder.service`:
 

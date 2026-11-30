@@ -18,6 +18,11 @@ def test_cli_version(capsys: pytest.CaptureFixture[str]) -> None:
     assert market_recorder.__version__ in capsys.readouterr().out
 
 
+def test_cli_no_command_prints_help(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([]) == 0
+    assert "usage:" in capsys.readouterr().out
+
+
 def test_cli_record_not_implemented(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["record"]) == 2
     assert "not implemented yet" in capsys.readouterr().err
