@@ -1,0 +1,23 @@
+# Template systemd USER unit for hb-market-recorder.
+# Runs as its own service, never under the hummingbot rebuild cron.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   sed 's|@INSTALL_DIR@|/path/to/hb-market-recorder|' deploy/systemd/hb-market-recorder.service \
+#     > ~/.config/systemd/user/hb-market-recorder.service
+#   systemctl --user daemon-reload && systemctl --user enable --now hb-market-recorder
+
+[Unit]
+Description=hb-market-recorder (L1 + trades tape recorder)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@INSTALL_DIR@
+ExecStart=pixi run hb-market-recorder record
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
