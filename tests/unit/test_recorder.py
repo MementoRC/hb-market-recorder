@@ -93,13 +93,17 @@ def test_delete_and_snapshot_reset_flow(tmp_path: Path) -> None:
     )
     rec.on_orderbook(
         PAIR, Update(bids=[(D("40"), D("1"))], asks=[(D("45"), D("1"))], gap_before=True)
+    )  # gap on a bare delta: no partial-book quote
+    rec.on_orderbook(PAIR, Update(bids=[(D("41"), D("1"))]))  # dropped while awaiting snapshot
+    rec.on_orderbook(
+        PAIR, Update(bids=[(D("30"), D("1"))], asks=[(D("35"), D("1"))], is_snapshot=True)
     )
     prices = [(r.bid_price, r.ask_price) for r in read_all(rec) if isinstance(r, QuoteRecord)]
     assert prices == [
         (D("99"), D("101")),
         (D("98"), D("101")),
         (D("50"), D("60")),
-        (D("40"), D("45")),
+        (D("30"), D("35")),
     ]
 
 

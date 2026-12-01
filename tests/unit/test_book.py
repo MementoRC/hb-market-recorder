@@ -1,3 +1,7 @@
+import logging
+
+import pytest
+
 from market_recorder.book import L1Book, TopOfBook
 from market_recorder.gateway import (
     MarketDataGatewayLike,
@@ -55,8 +59,40 @@ def test_snapshot_resets_sides() -> None:
     assert top == TopOfBook(D("97"), D("1"), D("103"), D("1"))
 
 
-def test_gap_before_resets_sides() -> None:
+def test_gap_with_snapshot_resets_sides() -> None:
+    """Kraken-style reconnect: gap_before + is_snapshot rebuilds and quotes immediately."""
     book = L1Book()
     book.apply(Update(bids=[(D("99"), D("1"))], asks=[(D("101"), D("2"))]))
-    top = book.apply(Update(bids=[(D("90"), D("1"))], asks=[(D("95"), D("1"))], gap_before=True))
+    top = book.apply(
+        Update(
+            bids=[(D("90"), D("1"))],
+            asks=[(D("95"), D("1"))],
+            gap_before=True,
+            is_snapshot=True,
+        )
+    )
     assert top == TopOfBook(D("90"), D("1"), D("95"), D("1"))
+
+
+def test_gap_on_bare_delta_pauses_until_snapshot(caplog: pytest.LogCaptureFixture) -> None:
+    book = L1Book("BTC-USD")
+    book.apply(Update(bids=[(D("99"), D("1"))], asks=[(D("101"), D("2"))]))
+    with caplog.at_level(logging.INFO):
+        # gap carried by a bare delta: no quote from the partial update
+        partial = Update(bids=[(D("98"), D("1"))], asks=[(D("97"), D("1"))], gap_before=True)
+        assert book.apply(partial) is None
+        # a second gap while waiting does not log again
+        assert book.apply(Update(bids=[(D("98"), D("1"))], gap_before=True)) is None
+        # following deltas are dropped
+        assert book.apply(Update(bids=[(D("99"), D("5"))], asks=[(D("101"), D("5"))])) is None
+        assert book.apply(Update(bids=[(D("99"), D("6"))])) is None
+        resync = Update(bids=[(D("100"), D("1"))], asks=[(D("102"), D("3"))], is_snapshot=True)
+        top = book.apply(resync)
+    assert top == TopOfBook(D("100"), D("1"), D("102"), D("3"))
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "BTC-USD" in warnings[0].getMessage()
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert infos == ["BTC-USD: snapshot received, resuming quotes (4 deltas dropped)"]
+    # normal operation resumed
+    assert book.apply(Update(bids=[(D("100"), D("2"))])) is not None

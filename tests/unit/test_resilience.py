@@ -125,7 +125,9 @@ def test_book_reset_and_emptied_side_forget_last_emitted() -> None:
     assert book.apply(snap()) is not None
     book2 = L1Book()
     book2.apply(snap())
-    again = Update(bids=[(D("99"), D("1"))], asks=[(D("101"), D("1"))], gap_before=True)
+    again = Update(
+        bids=[(D("99"), D("1"))], asks=[(D("101"), D("1"))], gap_before=True, is_snapshot=True
+    )
     assert book2.apply(again) is not None
     book3 = L1Book()
     book3.apply(snap())
@@ -239,6 +241,51 @@ async def test_stall_stops_run_with_failure(tmp_path: Path) -> None:
     clock.advance_s(2)
     with pytest.raises(RecorderFailure, match="stall"):
         await asyncio.wait_for(task, 5)
+
+
+class RejectingGateway(FakeGateway):
+    async def subscribe_orderbook(self, trading_pair: str, callback: object) -> object:
+        if trading_pair == "ETH-USD":
+            raise ConnectionError("subscription rejected")
+        return await super().subscribe_orderbook(trading_pair, callback)  # type: ignore[arg-type]
+
+
+async def test_subscribe_failure_unwinds_and_closes_writers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gw = RejectingGateway()
+    rec = Recorder(gw, "kraken", [PAIR, "ETH-USD"], tmp_path, clock_ns=Clock(T0))
+    closed: list[int] = []
+    orig_close = RotatingTapeWriter.close
+
+    def spy_close(self: RotatingTapeWriter) -> None:
+        closed.append(1)
+        orig_close(self)
+
+    monkeypatch.setattr(RotatingTapeWriter, "close", spy_close)
+    with pytest.raises(ConnectionError, match="rejected"):
+        await rec.run()
+    assert gw.events == [
+        "sub:book:BTC-USD",
+        "sub:trades:BTC-USD",
+        "unsub:trades:BTC-USD",
+        "unsub:book:BTC-USD",
+    ]
+    assert len(closed) == 2
+
+
+def test_cli_subscribe_failure_exits_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from market_recorder import cli
+
+    monkeypatch.setattr(cli, "resolve_factory", lambda _spec: RejectingGateway)
+    pairs = "BTC-USD,ETH-USD"
+    rc = cli.main(
+        ["record", "--gateway-factory", "x:y", "--pairs", pairs, "--out-dir", str(tmp_path)]
+    )
+    assert rc == 1
+    assert "rejected" in capsys.readouterr().err
 
 
 async def test_stall_disabled(tmp_path: Path) -> None:

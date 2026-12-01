@@ -41,8 +41,8 @@ class RecorderFailure(Exception):  # noqa: N818 - a failure outcome, not an erro
 class _PairState:
     """Per-pair recorder state: book, tape stream and per-kind COMMITTED sequence counters."""
 
-    def __init__(self, writer: RotatingTapeWriter) -> None:
-        self.book = L1Book()
+    def __init__(self, pair: str, writer: RotatingTapeWriter) -> None:
+        self.book = L1Book(pair)
         self.writer = writer
         self._seq = {"quote": 0, "trade": 0}
 
@@ -93,6 +93,7 @@ class Recorder:
         self.failure: str | None = None
         self._states = {
             pair: _PairState(
+                pair,
                 RotatingTapeWriter(
                     out_dir,
                     venue,
@@ -101,7 +102,7 @@ class Recorder:
                     max_bytes=max_bytes,
                     rotate_interval_s=rotate_interval_s,
                     clock_ns=clock_ns,
-                )
+                ),
             )
             for pair in self._pairs
         }

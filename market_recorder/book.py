@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from decimal import Decimal
 
     from market_recorder.gateway import OrderBookUpdateLike
+
+logger = logging.getLogger(__name__)
 
 
 class TopOfBook(NamedTuple):
@@ -22,10 +25,13 @@ class TopOfBook(NamedTuple):
 class L1Book:
     """Keeps both book sides from absolute-size updates and reports best bid/ask changes."""
 
-    def __init__(self) -> None:
+    def __init__(self, name: str = "") -> None:
+        self._name = name
         self._bids: dict[Decimal, Decimal] = {}
         self._asks: dict[Decimal, Decimal] = {}
         self._last: TopOfBook | None = None
+        self._awaiting_snapshot = False
+        self._dropped = 0
 
     @staticmethod
     def _apply_side(side: dict[Decimal, Decimal], levels: list[tuple[Decimal, Decimal]]) -> None:
@@ -41,11 +47,34 @@ class L1Book:
         The caller must call ``mark_emitted`` once the quote was durably written. A reset
         (snapshot / gap) or an empty side forgets the last emitted top, so the first quote after
         either is always emitted.
+
+        A gap carried by a bare delta (``gap_before`` without ``is_snapshot``) empties the book and
+        pauses quoting: deltas are dropped until the next snapshot rebuilds the book.
         """
-        if update.is_snapshot or update.gap_before:
-            self._bids.clear()
-            self._asks.clear()
-            self._last = None
+        if update.is_snapshot:
+            if self._awaiting_snapshot:
+                logger.info(
+                    "%s: snapshot received, resuming quotes (%d deltas dropped)",
+                    self._name,
+                    self._dropped,
+                )
+                self._awaiting_snapshot = False
+                self._dropped = 0
+            self._clear()
+        elif update.gap_before:
+            self._clear()
+            if not self._awaiting_snapshot:
+                logger.warning(
+                    "%s: venue gap without snapshot, pausing quotes until the next snapshot",
+                    self._name,
+                )
+                self._awaiting_snapshot = True
+                self._dropped = 0
+            self._dropped += 1
+            return None
+        elif self._awaiting_snapshot:
+            self._dropped += 1
+            return None
         self._apply_side(self._bids, list(update.bids))
         self._apply_side(self._asks, list(update.asks))
         if not self._bids or not self._asks:
@@ -55,6 +84,11 @@ class L1Book:
         ask = min(self._asks)
         top = TopOfBook(bid, self._bids[bid], ask, self._asks[ask])
         return None if top == self._last else top
+
+    def _clear(self) -> None:
+        self._bids.clear()
+        self._asks.clear()
+        self._last = None
 
     def mark_emitted(self, top: TopOfBook) -> None:
         """Record that ``top`` was written."""

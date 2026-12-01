@@ -14,6 +14,8 @@ optionally past `--max-bytes` uncompressed bytes, and every `--rotate-interval` 
 There is no flush API: data loss on SIGKILL or a crash is bounded by the rotate interval (the open
 file's unflushed tail).
 
+On a venue gap without a snapshot, quotes pause until the next snapshot (no partial-book quotes).
+
 The recorder exits 1 (so `Restart=on-failure` fires) after 5 consecutive tape write failures, or
 when no update or trade arrives for `--stall-timeout` seconds (default 300; 0 disables).
 
