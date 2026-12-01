@@ -18,7 +18,7 @@ jobs:
   refresh:
     permissions:
       contents: read
-    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-pixi-lock-refresh.yml@5bf949a4e26ca7fda03ac5379b1a941b2f62624a # v5.2.0
+    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-pixi-lock-refresh.yml@eb6a0d101f81aad634dde62f96423d166f323ff6 # v5.3.0
     with:
       target-branch: development
       auto-merge: true
