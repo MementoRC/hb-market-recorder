@@ -10,8 +10,8 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = {text = "Apache-2.0"}
 dependencies = [
-    # supported range: hb-data-type-primitives >=0.13.2,<0.14 (a git ref cannot express a range); TEMP pin to dev SHA until v0.13.2 tag exists - flip before merge
-    "hb-data-type-primitives @ git+https://github.com/MementoRC/hb-data-type-primitives.git@0bedef43f6065a05c7db29b45a85755c9f1cefbc",
+    # supported range: hb-data-type-primitives >=0.13.2,<0.14 (a git ref cannot express a range); TEMP: pinned to dtp development 4d7c2bd (tape hardening, dtp#88) until the v0.13.2 tag exists; flip before merge
+    "hb-data-type-primitives @ git+https://github.com/MementoRC/hb-data-type-primitives.git@4d7c2bd5659be8a034a86e44c214c201a2854159",
     "pydantic>=2.12.5,<3",
 ]
 
