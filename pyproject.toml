@@ -9,7 +9,14 @@ description = "Records L1 market data and trades to JSONL(.gz) tapes for humming
 readme = "README.md"
 requires-python = ">=3.12"
 license = {text = "Apache-2.0"}
-dependencies = []
+dependencies = [
+    # supported range: hb-data-type-primitives >=0.13.2,<0.14 (a git ref cannot express a range); TEMP pin to dev SHA until v0.13.2 tag exists - flip before merge
+    "hb-data-type-primitives @ git+https://github.com/MementoRC/hb-data-type-primitives.git@0bedef43f6065a05c7db29b45a85755c9f1cefbc",
+    "pydantic>=2.12.5,<3",
+]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [project.scripts]
 hb-market-recorder = "market_recorder.cli:main"
@@ -26,6 +33,7 @@ platforms = ["linux-64", "osx-arm64", "osx-64", "win-64"]
 
 [tool.pixi.dependencies]
 python = ">=3.12,<3.13"
+pydantic = ">=2.12.5,<3"
 
 [tool.pixi.pypi-dependencies]
 hb-market-recorder = { path = ".", editable = true }
@@ -79,13 +87,12 @@ lint-boundaries = "lint-imports"
 bandit-security = "bandit -c pyproject.toml -r market_recorder --severity-level medium --confidence-level medium"
 safety-check = "pip-audit --skip-editable"
 quality = { depends-on = ["check-conda-first", "lint", "format-check", "typecheck", "lint-boundaries", "bandit-security"] }
-check = { depends-on = ["check-conda-first", "quality", "typecheck", "test"] }
+check = { depends-on = ["check-conda-first", "quality", "typecheck", "coverage"] }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-pythonpath = ["."]
 python_files = "test_*.py"
 python_functions = "test_*"
 markers = [
