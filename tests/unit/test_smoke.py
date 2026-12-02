@@ -23,6 +23,10 @@ def test_cli_no_command_prints_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert "usage:" in capsys.readouterr().out
 
 
-def test_cli_record_not_implemented(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["record"]) == 2
-    assert "not implemented yet" in capsys.readouterr().err
+def test_cli_record_without_factory_is_a_usage_error(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["record"])
+    assert exc.value.code == 2
+    assert "--gateway-factory" in capsys.readouterr().err
