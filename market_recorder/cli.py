@@ -77,7 +77,7 @@ def resolve_factory(spec: str) -> Callable[[], Any]:
         raise FactoryError(msg)
     try:
         module = importlib.import_module(module_name)
-    except ImportError as exc:
+    except Exception as exc:
         msg = f"cannot import factory module {module_name!r}: {exc}"
         raise FactoryError(msg) from exc
     factory = getattr(module, attr, None)
@@ -100,15 +100,19 @@ async def _build_gateway(factory: Callable[[], Any]) -> MarketDataGatewayLike:
     except Exception as exc:
         msg = f"gateway factory failed: {exc}"
         raise FactoryError(msg) from exc
+    for method in ("subscribe_orderbook", "subscribe_trades"):
+        if not callable(getattr(gateway, method, None)):
+            msg = f"gateway factory returned {type(gateway).__name__!r} without {method}()"
+            raise FactoryError(msg)
     return gateway  # type: ignore[no-any-return]
 
 
-async def _record(args: argparse.Namespace, factory: Callable[[], Any]) -> int:
+async def _record(args: argparse.Namespace, factory: Callable[[], Any], pairs: list[str]) -> int:
     gateway = await _build_gateway(factory)
     recorder = Recorder(
         gateway,
         args.venue,
-        parse_pairs(args.pairs),
+        pairs,
         args.out_dir,
         gzip_enabled=args.gzip,
         max_bytes=args.max_bytes,
@@ -127,9 +131,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     logging.basicConfig(level=args.log_level)
+    pairs = parse_pairs(args.pairs)
+    if not pairs:
+        parser.error("--pairs must name at least one trading pair")
+    for flag, value in (
+        ("--stall-timeout", args.stall_timeout),
+        ("--rotate-interval", args.rotate_interval),
+    ):
+        if value < 0:
+            parser.error(f"{flag} must be >= 0")
     try:
         factory = resolve_factory(args.gateway_factory)
-        return asyncio.run(_record(args, factory))
+        return asyncio.run(_record(args, factory, pairs))
     except FactoryError as exc:
         print(f"hb-market-recorder: error: {exc}", file=sys.stderr)
         return 2

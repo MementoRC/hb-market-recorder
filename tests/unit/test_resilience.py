@@ -228,6 +228,7 @@ async def test_stall_stops_run_with_failure(tmp_path: Path) -> None:
         [PAIR],
         tmp_path,
         clock_ns=clock,
+        monotonic_ns=clock,
         stall_timeout_s=10,
         stall_check_interval_s=0.01,
     )

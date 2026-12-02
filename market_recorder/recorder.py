@@ -7,6 +7,7 @@ import contextlib
 import logging
 import signal
 import time
+from collections import deque
 from contextlib import AsyncExitStack
 from functools import partial
 from typing import TYPE_CHECKING
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _SIDES = {"BUY": TradeType.BUY, "SELL": TradeType.SELL}
+_TRADE_DEDUPE_WINDOW = 4096
 
 
 class RecorderFailure(Exception):  # noqa: N818 - a failure outcome, not an error class
@@ -44,14 +46,27 @@ class _PairState:
     def __init__(self, pair: str, writer: RotatingTapeWriter) -> None:
         self.book = L1Book(pair)
         self.writer = writer
-        self._seq = {"quote": 0, "trade": 0}
+        self.failures = 0
+        self.seen_trades: set[str] = set()
+        self._seen_order: deque[str] = deque()
+        self._seq = 0
 
-    def next_seq(self, kind: str) -> int:
-        """Seq for the next record of ``kind`` (not consumed until ``commit``)."""
-        return self._seq[kind] + 1
+    def next_seq(self) -> int:
+        """Seq for the next record of this pair (not consumed until ``commit``)."""
+        return self._seq + 1
 
-    def commit(self, kind: str, seq: int) -> None:
-        self._seq[kind] = seq
+    def commit(self, seq: int) -> None:
+        self._seq = seq
+
+    def remember_trade(self, trade_id: str) -> bool:
+        """Remember ``trade_id``; False if it was already seen (bounded memory)."""
+        if trade_id in self.seen_trades:
+            return False
+        self.seen_trades.add(trade_id)
+        self._seen_order.append(trade_id)
+        if len(self._seen_order) > _TRADE_DEDUPE_WINDOW:
+            self.seen_trades.discard(self._seen_order.popleft())
+        return True
 
 
 class Recorder:
@@ -76,11 +91,13 @@ class Recorder:
         stall_check_interval_s: float | None = None,
         max_write_failures: int = 5,
         clock_ns: Callable[[], int] = time.time_ns,
+        monotonic_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
         self._gateway = gateway
         self._venue = venue
         self._pairs = list(dict.fromkeys(pairs))
         self._clock_ns = clock_ns
+        self._mono_ns = monotonic_ns
         self._max_write_failures = max_write_failures
         self._stall_ns = int(stall_timeout_s * 1_000_000_000)
         self._stall_check_s = (
@@ -88,8 +105,7 @@ class Recorder:
             if stall_check_interval_s is not None
             else min(max(stall_timeout_s / 4, 0.05), 5.0)
         )
-        self._failures = 0
-        self._last_event_ns = clock_ns()
+        self._last_event_ns = monotonic_ns()
         self.failure: str | None = None
         self._states = {
             pair: _PairState(
@@ -124,85 +140,102 @@ class Recorder:
         self.request_stop()
 
     def _write(self, state: _PairState, record: TapeRecord) -> bool:
-        """Write one record; True if it landed. Counts consecutive failures."""
+        """Write one record; True if it landed. Counts consecutive failures PER PAIR."""
         try:
             written = state.writer.write(record)
         except Exception:
-            self._failures += 1
+            state.failures += 1
             logger.exception(
                 "tape write failed for %s %s (%d consecutive)",
                 self._venue,
                 record.trading_pair,
-                self._failures,
+                state.failures,
             )
-            if self._failures >= self._max_write_failures:
-                self._fail(f"{self._failures} consecutive tape write failures")
+            if state.failures >= self._max_write_failures:
+                self._fail(
+                    f"{state.failures} consecutive tape write failures for {record.trading_pair}"
+                )
             return False
         if written:
-            self._failures = 0
+            state.failures = 0
         return written
 
     def on_orderbook(self, pair: str, update: OrderBookUpdateLike) -> None:
-        """Handle one order book update for ``pair`` (never raises)."""
+        """Handle one order book update for ``pair`` (never raises).
+
+        The stall watchdog is only fed by updates that were processed without error.
+        """
         local_ns = self._clock_ns()
-        self._last_event_ns = local_ns
         try:
-            state = self._states[pair]
-            top = state.book.candidate(update)
-            if top is None:
-                return
-            record = QuoteRecord(
-                venue=self._venue,
-                trading_pair=pair,
-                recv_ts_ns=update.recv_ts_ns if update.recv_ts_ns is not None else local_ns,
-                exch_ts_ns=update.exch_ts_ns,
-                seq=state.next_seq("quote"),
-                venue_seq=update.venue_seq,
-                bid_price=top.bid_price,
-                bid_size=top.bid_size,
-                ask_price=top.ask_price,
-                ask_size=top.ask_size,
-            )
-            if self._write(state, record):
-                state.book.mark_emitted(top)
-                state.commit("quote", record.seq)
+            self._handle_orderbook(pair, update, local_ns)
+            self._last_event_ns = self._mono_ns()
         except Exception:
             logger.exception("order book callback failed for %s %s", self._venue, pair)
+
+    def _handle_orderbook(self, pair: str, update: OrderBookUpdateLike, local_ns: int) -> None:
+        state = self._states[pair]
+        top = state.book.candidate(update)
+        if top is None:
+            return
+        record = QuoteRecord(
+            venue=self._venue,
+            trading_pair=pair,
+            recv_ts_ns=update.recv_ts_ns if update.recv_ts_ns is not None else local_ns,
+            exch_ts_ns=update.exch_ts_ns,
+            seq=state.next_seq(),
+            venue_seq=update.venue_seq,
+            bid_price=top.bid_price,
+            bid_size=top.bid_size,
+            ask_price=top.ask_price,
+            ask_size=top.ask_size,
+        )
+        if self._write(state, record):
+            state.book.mark_emitted(top)
+            state.commit(record.seq)
 
     def on_trade(self, pair: str, event: TradeEventLike) -> None:
         """Handle one trade for ``pair`` (never raises).
 
         ``exch_ts_ns`` is taken as given; when absent it is derived from the legacy ``timestamp``
         (float seconds) via ``seconds_to_ns`` (None when that timestamp is not positive).
+        A trade id seen recently for the pair is a redelivery and is skipped.
         """
         local_ns = self._clock_ns()
-        self._last_event_ns = local_ns
         try:
-            side = _SIDES.get(event.side.name)
-            if side is None:
-                logger.warning(
-                    "skipping trade %s with side %r", event.exchange_trade_id, event.side
-                )
-                return
-            state = self._states[pair]
-            exch = event.exch_ts_ns
-            if exch is None and event.timestamp > 0:
-                exch = seconds_to_ns(event.timestamp)
-            record = TradeRecord(
-                venue=self._venue,
-                trading_pair=pair,
-                recv_ts_ns=event.recv_ts_ns if event.recv_ts_ns is not None else local_ns,
-                exch_ts_ns=exch,
-                seq=state.next_seq("trade"),
-                price=event.price,
-                size=event.amount,
-                side=side,
-                trade_id=event.exchange_trade_id,
-            )
-            if self._write(state, record):
-                state.commit("trade", record.seq)
+            self._handle_trade(pair, event, local_ns)
+            self._last_event_ns = self._mono_ns()
         except Exception:
             logger.exception("trade callback failed for %s %s", self._venue, pair)
+
+    def _handle_trade(self, pair: str, event: TradeEventLike, local_ns: int) -> None:
+        side = _SIDES.get(event.side.name)
+        if side is None:
+            logger.warning("skipping trade %s with side %r", event.exchange_trade_id, event.side)
+            return
+        state = self._states[pair]
+        trade_id = event.exchange_trade_id
+        if trade_id and trade_id in state.seen_trades:
+            logger.debug("skipping redelivered trade %s %s %s", self._venue, pair, trade_id)
+            return
+        exch = event.exch_ts_ns
+        if exch is None and event.timestamp > 0:
+            exch = seconds_to_ns(event.timestamp)
+        record = TradeRecord(
+            venue=self._venue,
+            trading_pair=pair,
+            recv_ts_ns=event.recv_ts_ns if event.recv_ts_ns is not None else local_ns,
+            exch_ts_ns=exch,
+            seq=state.next_seq(),
+            venue_seq=getattr(event, "venue_seq", None),
+            price=event.price,
+            size=event.amount,
+            side=side,
+            trade_id=trade_id,
+        )
+        if self._write(state, record):
+            state.commit(record.seq)
+            if trade_id:
+                state.remember_trade(trade_id)
 
     def _install_signals(self, loop: asyncio.AbstractEventLoop) -> list[signal.Signals]:
         installed: list[signal.Signals] = []
@@ -218,7 +251,7 @@ class Recorder:
     async def _watch_stall(self) -> None:
         while True:
             await asyncio.sleep(self._stall_check_s)
-            idle = self._clock_ns() - self._last_event_ns
+            idle = self._mono_ns() - self._last_event_ns
             if idle >= self._stall_ns:
                 self._fail(f"no market data for {idle / 1_000_000_000:.0f}s (stall)")
                 return
@@ -245,7 +278,7 @@ class Recorder:
                     )
                     await stack.enter_async_context(trade_cm)
                 logger.info("recording %s %s", self._venue, ",".join(self._pairs))
-                self._last_event_ns = self._clock_ns()
+                self._last_event_ns = self._mono_ns()
                 if self._stall_ns > 0:
                     watchdog = asyncio.create_task(self._watch_stall())
                 await self.stop_event.wait()
@@ -278,8 +311,17 @@ class Recorder:
 
     async def _start_gateway(self, stack: AsyncExitStack) -> None:
         start = getattr(self._gateway, "start", None)
-        if callable(start):
-            await start()
         stop = getattr(self._gateway, "stop", None)
+        if callable(start):
+            try:
+                await start()
+            except BaseException:
+                # start() may have acquired resources before failing: release them best-effort.
+                if callable(stop):
+                    try:
+                        await stop()
+                    except Exception:
+                        logger.exception("gateway stop after failed start also failed")
+                raise
         if callable(stop):
             stack.push_async_callback(stop)
