@@ -49,14 +49,15 @@ class _PairState:
         self.failures = 0
         self.seen_trades: set[str] = set()
         self._seen_order: deque[str] = deque()
-        self._seq = 0
+        # dtp's reader requires seq == previous + 1 per (venue, pair, kind) stream
+        self._seq = {"quote": 0, "trade": 0}
 
-    def next_seq(self) -> int:
-        """Seq for the next record of this pair (not consumed until ``commit``)."""
-        return self._seq + 1
+    def next_seq(self, kind: str) -> int:
+        """Seq for the next record of ``kind`` (not consumed until ``commit``)."""
+        return self._seq[kind] + 1
 
-    def commit(self, seq: int) -> None:
-        self._seq = seq
+    def commit(self, kind: str, seq: int) -> None:
+        self._seq[kind] = seq
 
     def remember_trade(self, trade_id: str) -> bool:
         """Remember ``trade_id``; False if it was already seen (bounded memory)."""
@@ -182,7 +183,7 @@ class Recorder:
             trading_pair=pair,
             recv_ts_ns=update.recv_ts_ns if update.recv_ts_ns is not None else local_ns,
             exch_ts_ns=update.exch_ts_ns,
-            seq=state.next_seq(),
+            seq=state.next_seq("quote"),
             venue_seq=update.venue_seq,
             bid_price=top.bid_price,
             bid_size=top.bid_size,
@@ -191,7 +192,7 @@ class Recorder:
         )
         if self._write(state, record):
             state.book.mark_emitted(top)
-            state.commit(record.seq)
+            state.commit("quote", record.seq)
 
     def on_trade(self, pair: str, event: TradeEventLike) -> None:
         """Handle one trade for ``pair`` (never raises).
@@ -225,7 +226,7 @@ class Recorder:
             trading_pair=pair,
             recv_ts_ns=event.recv_ts_ns if event.recv_ts_ns is not None else local_ns,
             exch_ts_ns=exch,
-            seq=state.next_seq(),
+            seq=state.next_seq("trade"),
             venue_seq=getattr(event, "venue_seq", None),
             price=event.price,
             size=event.amount,
@@ -233,7 +234,7 @@ class Recorder:
             trade_id=trade_id,
         )
         if self._write(state, record):
-            state.commit(record.seq)
+            state.commit("trade", record.seq)
             if trade_id:
                 state.remember_trade(trade_id)
 

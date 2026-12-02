@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 from data_type_primitives.tape import TapeReader, TapeWriter
+from data_type_primitives.tape.reader import TapeGap
 
 from market_recorder.cli import FactoryError, _build_gateway, main
 from market_recorder.recorder import Recorder, RecorderFailure
@@ -25,12 +26,24 @@ def records(rec: Recorder, pair: str = PAIR) -> list[object]:
     return [r for p in rec.written_paths[pair] for r in TapeReader(p)]
 
 
-def test_seq_is_shared_by_quotes_and_trades(tmp_path: Path) -> None:
-    rec = Recorder(FakeGateway(), "kraken", [PAIR], tmp_path, clock_ns=Clock(T0))
-    rec.on_orderbook(PAIR, snap())
-    rec.on_trade(PAIR, Trade(exchange_trade_id="a"))
-    rec.on_orderbook(PAIR, snap("102"))
-    assert [r.seq for r in records(rec)] == [1, 2, 3]  # type: ignore[attr-defined]
+def test_seq_is_contiguous_per_kind_across_rotation(tmp_path: Path) -> None:
+    clock = Clock(T0)
+    rec = Recorder(FakeGateway(), "kraken", [PAIR], tmp_path, clock_ns=clock, rotate_interval_s=60)
+    for i in range(6):
+        rec.on_orderbook(PAIR, snap(str(101 + i)))
+        rec.on_trade(PAIR, Trade(exchange_trade_id=f"t{i}"))
+        rec.on_trade(PAIR, Trade(exchange_trade_id=f"t{i}"))  # redelivery: must not eat a seq
+        if i == 2:
+            clock.advance_s(61)  # rotate mid-stream
+    rec.close_writers()
+    paths = rec.written_paths[PAIR]
+    assert len(paths) == 2
+    items = [r for p in paths for r in TapeReader(p).read(emit_gaps=True)]
+    assert not [r for r in items if isinstance(r, TapeGap)], items
+    quotes = [r.seq for r in items if type(r).__name__ == "QuoteRecord"]
+    trades = [r.seq for r in items if type(r).__name__ == "TradeRecord"]
+    assert quotes == [1, 2, 3, 4, 5, 6]
+    assert trades == [1, 2, 3, 4, 5, 6]
 
 
 def test_redelivered_trade_is_written_once_and_venue_seq_kept(tmp_path: Path) -> None:

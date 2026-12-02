@@ -35,8 +35,9 @@ L2 domain package under ADR 0001:
 - Consumes an injected `MarketDataGateway`-shaped `Protocol`, composed at L3.
 - Never imports `hb-market-connector` (no L2 -> L2) and never imports `hummingbot`. An
   import-linter `forbidden` contract (`pixi run lint-boundaries`) enforces both.
-- Runtime dependency: `hb-data-type-primitives>=0.13.2,<0.14` (tape record types + JSONL codec),
-  currently pinned to a dev SHA until the v0.13.2 tag exists.
+- Runtime dependency: `hb-data-type-primitives>=0.13.3,<0.14` (tape record types + JSONL codec),
+  currently pinned to a dev SHA until the v0.13.3 tag exists.
+- Run one recorder instance per --out-dir (writers are not shared across processes).
 - Python and conda-forge only.
 
 ## Development
