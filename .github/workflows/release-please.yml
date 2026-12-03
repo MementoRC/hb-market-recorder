@@ -31,8 +31,14 @@ jobs:
     steps:
       # Release commits are created through the GitHub API and signed by
       # GitHub (web-flow), so no GPG setup or extra secret is needed.
+      # Release-PR upkeep: runs on development only. The action never tags here
+      # (skip-github-release is always true): with target-branch development it
+      # would tag the release PR's merge commit ON DEVELOPMENT, so a release
+      # merged after the promoted revision could ship before it reaches main.
+      # Tagging is done by the "Tag the promoted release" step below instead.
       - name: Release Please
         id: release
+        if: github.ref == 'refs/heads/development'
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7  # v5.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -43,13 +49,46 @@ jobs:
           # config file (extra-files, changelog-sections, pre-major bumps).
           config-file: .release-please-config.json
           manifest-file: .release-please-manifest.json
-          # Split release-PR upkeep from tagging: a run on development only
-          # opens/updates the release PR; a run on main (the promote) creates
-          # the tag and GitHub release, so nothing is released before promotion.
-          # Each side is allowed only on its own ref, so a manual dispatch from
-          # any other ref does neither.
-          skip-github-release: ${{ github.ref != 'refs/heads/main' }}
-          skip-github-pull-request: ${{ github.ref != 'refs/heads/development' }}
+          skip-github-release: true
+
+      # Tagging: runs on main only (the promote). Version and notes are read from
+      # the promoted main commit itself (manifest + CHANGELOG.md at github.sha) and
+      # the tag/release is created ON THAT SHA, so a release is published exactly
+      # when, and exactly as, it reaches main. Idempotent: a re-run is a no-op once
+      # the tag exists. A manual dispatch from any other ref does nothing here.
+      - name: Tag the promoted release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          raw='Accept: application/vnd.github.raw'
+          version=$(gh api -H "$raw" "repos/$GH_REPO/contents/.release-please-manifest.json?ref=$SHA" | jq -r '.["."]')
+          tag="v${version}"  # include-component-in-tag is false in the config
+          if gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "$tag already exists; nothing to tag"
+            exit 0
+          fi
+          # Notes: this version's section of CHANGELOG.md at the promoted commit.
+          gh api -H "$raw" "repos/$GH_REPO/contents/CHANGELOG.md?ref=$SHA" 2>/dev/null \
+            | awk -v v="$version" '
+                /^## / { if (found) exit; if (index($0, "[" v "]") || index($0, "## " v)) { found = 1; next } }
+                found' > "$RUNNER_TEMP/notes.md" || true
+          if [ -s "$RUNNER_TEMP/notes.md" ]; then
+            notes=(--notes-file "$RUNNER_TEMP/notes.md")
+          else
+            notes=(--generate-notes)
+          fi
+          gh release create "$tag" --target "$SHA" --title "$tag" "${notes[@]}"
+          # Mark this version's release PR as tagged, as release-please would,
+          # so it does not block opening the next release PR on development.
+          gh pr list --state merged --base development --label 'autorelease: pending' \
+              --json number,title --jq ".[] | select(.title | contains(\" $version\")) | .number" \
+            | while read -r pr; do
+                gh pr edit "$pr" --remove-label 'autorelease: pending' --add-label 'autorelease: tagged'
+              done
 
       # A PR opened or updated with github.token starts no push/pull_request
       # workflows, so the required checks from ci.yml would never report.
