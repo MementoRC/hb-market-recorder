@@ -85,7 +85,7 @@ jobs:
           # Mark this version's release PR as tagged, as release-please would,
           # so it does not block opening the next release PR on development.
           gh pr list --state merged --base development --label 'autorelease: pending' \
-              --json number,title --jq ".[] | select(.title | contains(\" $version\")) | .number" \
+              --json number,title --jq ".[] | select(.title | endswith(\" $version\")) | .number" \
             | while read -r pr; do
                 gh pr edit "$pr" --remove-label 'autorelease: pending' --add-label 'autorelease: tagged'
               done
