@@ -10,13 +10,13 @@ import time
 from collections import deque
 from contextlib import AsyncExitStack
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from data_type_primitives import TradeType
 from data_type_primitives.tape import QuoteRecord, TradeRecord, seconds_to_ns
 
 from market_recorder.book import L1Book
-from market_recorder.writer import RotatingTapeWriter
+from market_recorder.writer import RotatingTapeWriter, sanitize
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -34,6 +34,27 @@ logger = logging.getLogger(__name__)
 
 _SIDES = {"BUY": TradeType.BUY, "SELL": TradeType.SELL}
 _TRADE_DEDUPE_WINDOW = 4096
+_PENDING_TRADES_MAX = 256
+
+
+class _PendingTrade(NamedTuple):
+    """A trade accepted but not yet durably written."""
+
+    event: TradeEventLike
+    local_ns: int
+    side: TradeType
+
+
+def _reject_colliding_pairs(pairs: list[str]) -> None:
+    """Raise ValueError if two distinct pairs would share one tape directory."""
+    owner: dict[str, str] = {}
+    for pair in pairs:
+        key = sanitize(pair)
+        if owner.setdefault(key, pair) != pair:
+            msg = (
+                f"trading pairs {owner[key]!r} and {pair!r} map to the same tape directory {key!r}"
+            )
+            raise ValueError(msg)
 
 
 class RecorderFailure(Exception):  # noqa: N818 - a failure outcome, not an error class
@@ -48,6 +69,9 @@ class _PairState:
         self.writer = writer
         self.failures = 0
         self.seen_trades: set[str] = set()
+        # trades whose write failed, retried in order before the next trade write; the oldest is
+        # dropped (and logged) once ``_PENDING_TRADES_MAX`` are waiting
+        self.pending: deque[_PendingTrade] = deque(maxlen=_PENDING_TRADES_MAX)
         self._seen_order: deque[str] = deque()
         # dtp's reader requires seq == previous + 1 per (venue, pair, kind) stream
         self._seq = {"quote": 0, "trade": 0}
@@ -97,6 +121,7 @@ class Recorder:
         self._gateway = gateway
         self._venue = venue
         self._pairs = list(dict.fromkeys(pairs))
+        _reject_colliding_pairs(self._pairs)
         self._clock_ns = clock_ns
         self._mono_ns = monotonic_ns
         self._max_write_failures = max_write_failures
@@ -119,6 +144,7 @@ class Recorder:
                     max_bytes=max_bytes,
                     rotate_interval_s=rotate_interval_s,
                     clock_ns=clock_ns,
+                    monotonic_ns=monotonic_ns,
                 ),
             )
             for pair in self._pairs
@@ -174,6 +200,8 @@ class Recorder:
             logger.exception("order book callback failed for %s %s", self._venue, pair)
 
     def _handle_orderbook(self, pair: str, update: OrderBookUpdateLike, local_ns: int) -> None:
+        if self._foreign_pair(pair, update):
+            return
         state = self._states[pair]
         top = state.book.candidate(update)
         if top is None:
@@ -213,30 +241,57 @@ class Recorder:
         if side is None:
             logger.warning("skipping trade %s with side %r", event.exchange_trade_id, event.side)
             return
+        if self._foreign_pair(pair, event):
+            return
         state = self._states[pair]
         trade_id = event.exchange_trade_id
-        if trade_id and trade_id in state.seen_trades:
+        if trade_id and (
+            trade_id in state.seen_trades
+            or any(p.event.exchange_trade_id == trade_id for p in state.pending)
+        ):
             logger.debug("skipping redelivered trade %s %s %s", self._venue, pair, trade_id)
             return
-        exch = event.exch_ts_ns
-        if exch is None and event.timestamp > 0:
-            exch = seconds_to_ns(event.timestamp)
-        record = TradeRecord(
-            venue=self._venue,
-            trading_pair=pair,
-            recv_ts_ns=event.recv_ts_ns if event.recv_ts_ns is not None else local_ns,
-            exch_ts_ns=exch,
-            seq=state.next_seq("trade"),
-            venue_seq=getattr(event, "venue_seq", None),
-            price=event.price,
-            size=event.amount,
-            side=side,
-            trade_id=trade_id,
-        )
-        if self._write(state, record):
+        if len(state.pending) == state.pending.maxlen:
+            logger.error("pending trade buffer full for %s %s: dropping oldest", self._venue, pair)
+        state.pending.append(_PendingTrade(event, local_ns, side))
+        self._drain_pending(pair, state)
+
+    def _drain_pending(self, pair: str, state: _PairState) -> None:
+        """Write pending trades in order; stop at the first failure (kept for the next attempt)."""
+        while state.pending:
+            item = state.pending[0]
+            event = item.event
+            exch = event.exch_ts_ns
+            if exch is None and event.timestamp > 0:
+                exch = seconds_to_ns(event.timestamp)
+            record = TradeRecord(
+                venue=self._venue,
+                trading_pair=pair,
+                recv_ts_ns=event.recv_ts_ns if event.recv_ts_ns is not None else item.local_ns,
+                exch_ts_ns=exch,
+                seq=state.next_seq("trade"),
+                venue_seq=getattr(event, "venue_seq", None),
+                price=event.price,
+                size=event.amount,
+                side=item.side,
+                trade_id=event.exchange_trade_id,
+            )
+            if not self._write(state, record):
+                return
+            state.pending.popleft()
             state.commit("trade", record.seq)
-            if trade_id:
-                state.remember_trade(trade_id)
+            if event.exchange_trade_id:
+                state.remember_trade(event.exchange_trade_id)
+
+    def _foreign_pair(self, pair: str, event: object) -> bool:
+        """True (and warn) if the event names a different pair than the one it was bound to."""
+        claimed = getattr(event, "trading_pair", None)
+        if claimed and claimed != pair:
+            logger.warning(
+                "skipping event for %s delivered to the %s %s callback", claimed, self._venue, pair
+            )
+            return True
+        return False
 
     def _install_signals(self, loop: asyncio.AbstractEventLoop) -> list[signal.Signals]:
         installed: list[signal.Signals] = []
@@ -302,6 +357,8 @@ class Recorder:
         """
         first: Exception | None = None
         for pair, state in self._states.items():
+            if state.pending:
+                self._drain_pending(pair, state)  # last chance for trades that failed earlier
             try:
                 state.writer.close()
             except Exception as exc:
