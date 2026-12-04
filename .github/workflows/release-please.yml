@@ -66,26 +66,30 @@ jobs:
           set -euo pipefail
           raw='Accept: application/vnd.github.raw'
           version=$(gh api -H "$raw" "repos/$GH_REPO/contents/.release-please-manifest.json?ref=$SHA" | jq -r '.["."]')
-          tag="v${version}"  # include-component-in-tag is false in the config
-          if gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
-            echo "$tag already exists; nothing to tag"
-            exit 0
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::unexpected manifest version '$version'"
+            exit 1
           fi
-          # Notes: this version's section of CHANGELOG.md at the promoted commit.
-          gh api -H "$raw" "repos/$GH_REPO/contents/CHANGELOG.md?ref=$SHA" 2>/dev/null \
-            | awk -v v="$version" '
-                /^## / { if (found) exit; if (index($0, "[" v "]") || index($0, "## " v)) { found = 1; next } }
-                found' > "$RUNNER_TEMP/notes.md" || true
-          if [ -s "$RUNNER_TEMP/notes.md" ]; then
-            notes=(--notes-file "$RUNNER_TEMP/notes.md")
+          tag="v${version}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag release already exists; nothing to tag"
           else
-            notes=(--generate-notes)
+            if tag_sha=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha 2>/dev/null) && [ "$tag_sha" != "$SHA" ]; then
+              echo "::warning::$tag already points at $tag_sha, not $SHA; creating the release on the existing tag"
+            fi
+            gh api -H "$raw" "repos/$GH_REPO/contents/CHANGELOG.md?ref=$SHA" 2>/dev/null \
+              | awk -v v="$version" '
+                  /^## / { if (found) exit; if (index($0, "[" v "]") || index($0, "## " v)) { found = 1; next } }
+                  found' > "$RUNNER_TEMP/notes.md" || true
+            if [ -s "$RUNNER_TEMP/notes.md" ]; then
+              notes=(--notes-file "$RUNNER_TEMP/notes.md")
+            else
+              notes=(--generate-notes)
+            fi
+            gh release create "$tag" --target "$SHA" --title "$tag" "${notes[@]}"
           fi
-          gh release create "$tag" --target "$SHA" --title "$tag" "${notes[@]}"
-          # Mark this version's release PR as tagged, as release-please would,
-          # so it does not block opening the next release PR on development.
-          gh pr list --state merged --base development --label 'autorelease: pending' \
-              --json number,title --jq ".[] | select(.title | endswith(\" $version\")) | .number" \
+          gh pr list --state merged --base development --label 'autorelease: pending' --json number,title \
+            | jq -r --arg v "$version" '.[] | select(.title | endswith(" " + $v)) | .number' \
             | while read -r pr; do
                 gh pr edit "$pr" --remove-label 'autorelease: pending' --add-label 'autorelease: tagged'
               done
