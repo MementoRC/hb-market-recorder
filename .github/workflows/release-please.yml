@@ -11,8 +11,10 @@ permissions:
   contents: read
 
 concurrency:
-  # Per-ref group: a pending run on one branch is never replaced by a run on
-  # the other (their work differs: PR upkeep vs tagging).
+  # One group per ref: main runs (tagging) are serialized, so two promotions can
+  # never tag concurrently; development runs (PR upkeep) likewise. A newer push
+  # replaces a still-pending run on the same ref; the tag step is idempotent and
+  # the newer run tags the version it promotes.
   group: release-please-${{ github.ref }}
   cancel-in-progress: false
 
@@ -51,13 +53,16 @@ jobs:
           manifest-file: .release-please-manifest.json
           skip-github-release: true
 
-      # Tagging: runs on main only (the promote). Version and notes are read from
-      # the promoted main commit itself (manifest + CHANGELOG.md at github.sha) and
-      # the tag/release is created ON THAT SHA, so a release is published exactly
-      # when, and exactly as, it reaches main. Idempotent: a re-run is a no-op once
-      # the tag exists. Only a push to main tags: a manual dispatch (on any ref, main included) never tags or releases.
+      # Tagging: runs on a push to main only (the promote); a manual dispatch never
+      # tags. Version and notes are read from the promoted commit itself (manifest +
+      # CHANGELOG.md at github.sha). The tag is created on that SHA by gh release create
+      # --target and re-checked afterwards, so a release ships exactly what reached
+      # main. An existing tag must point at the promoted commit or an
+      # ancestor of it (tagged on development, then promoted); anything else fails
+      # before publishing or relabelling. Lookups fail closed: only a 404 / "release
+      # not found" counts as absent. Idempotent: a re-run is a no-op.
       - name: Tag the promoted release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -65,21 +70,54 @@ jobs:
         run: |
           set -euo pipefail
           raw='Accept: application/vnd.github.raw'
+          err="$RUNNER_TEMP/gh-err"
           version=$(gh api -H "$raw" "repos/$GH_REPO/contents/.release-please-manifest.json?ref=$SHA" | jq -r '.["."]')
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+          # SemVer 2.0.0: no leading zeros, non-empty identifiers.
+          n='(0|[1-9][0-9]*)'
+          id='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          semver="^$n\.$n\.$n(-$id(\.$id)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
+          if [[ ! "$version" =~ $semver ]]; then
             echo "::error::unexpected manifest version '$version'"
             exit 1
           fi
           tag="v${version}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "$tag release already exists; nothing to tag"
-          else
-            # gh release create --target only applies when it creates the tag. A tag
-            # left on any other commit would publish that commit, so refuse.
-            if tag_sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha 2>/dev/null) && [ "$tag_sha" != "$SHA" ]; then
-              echo "::error::$tag already points at $tag_sha, not the promoted commit $SHA; refusing to publish. Delete or move the tag, then re-run."
+          prerelease=()
+          if [[ "${version%%+*}" == *-* ]]; then prerelease=(--prerelease); fi
+
+          # Prints the commit the tag points at, or nothing if the tag does not exist.
+          # Any error other than a 404 fails the step.
+          tag_commit() {
+            if gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>"$err"; then
+              gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha
+            elif grep -Eq '\(HTTP 404\)$' "$err"; then
+              return 0
+            else
+              cat "$err" >&2
+              return 1
+            fi
+          }
+          # True if commit $1 is the promoted commit or an ancestor of it.
+          on_promoted_history() {
+            [ "$1" = "$SHA" ] && return 0
+            [ "$(gh api "repos/$GH_REPO/compare/$1...$SHA" --jq .status)" = "ahead" ]
+          }
+          refuse() {
+            echo "::error::$tag points at $1, which is neither the promoted commit $SHA nor an ancestor of it; refusing to publish or relabel. Move or delete the tag, then re-run."
+            exit 1
+          }
+
+          tag_sha=$(tag_commit)
+          if [ -n "$tag_sha" ] && ! on_promoted_history "$tag_sha"; then
+            refuse "$tag_sha"
+          fi
+
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>"$err"); then
+            if [ "$draft" = "true" ]; then
+              echo "::error::$tag has a draft release; publish or delete it by hand, then re-run."
               exit 1
             fi
+            echo "$tag release already exists; nothing to publish"
+          elif grep -qi 'release not found' "$err"; then
             gh api -H "$raw" "repos/$GH_REPO/contents/CHANGELOG.md?ref=$SHA" 2>/dev/null \
               | awk -v v="$version" '
                   /^## / { if (found) exit; if (index($0, "[" v "]") || index($0, "## " v)) { found = 1; next } }
@@ -89,15 +127,36 @@ jobs:
             else
               notes=(--generate-notes)
             fi
-            gh release create "$tag" --target "$SHA" --title "$tag" "${notes[@]}"
+            # Creates the tag on $SHA when it does not exist yet. --target is ignored
+            # if the tag appeared in the meantime, so the tag is re-checked and the
+            # release withdrawn if it landed anywhere else.
+            gh release create "$tag" --target "$SHA" --title "$tag" "${prerelease[@]}" "${notes[@]}"
+            tag_sha=$(tag_commit)
+            if [ -z "$tag_sha" ] || ! on_promoted_history "$tag_sha"; then
+              gh release delete "$tag" --yes || true
+              refuse "${tag_sha:-<missing>}"
+            fi
+          else
+            cat "$err" >&2
+            exit 1
           fi
+
           # skip-github-release means release-please may never create this label, and
           # gh pr edit fails on a missing label, leaving the PR 'autorelease: pending'
-          # (which blocks the next release PR). Create it idempotently first.
-          gh label create 'autorelease: tagged' --color EDEDED \
-            --description 'release-please: release tagged on main' >/dev/null 2>&1 || true
-          gh pr list --state merged --base development --label 'autorelease: pending' --json number,title \
-            | jq -r --arg v "$version" '.[] | select(.title | endswith(" " + $v)) | .number' \
+          # (which blocks the next release PR). Create it if missing; fail if absent.
+          if ! gh label create 'autorelease: tagged' --color EDEDED \
+              --description 'release-please: release tagged on main' >/dev/null 2>"$err"; then
+            gh api "repos/$GH_REPO/labels/autorelease%3A%20tagged" >/dev/null || {
+              cat "$err" >&2
+              echo "::error::label 'autorelease: tagged' is missing and could not be created"
+              exit 1
+            }
+          fi
+          gh pr list --state merged --base development --label 'autorelease: pending' \
+              --limit 200 --json number,title,headRefName \
+            | jq -r --arg v "$version" '.[]
+                | select((.headRefName | startswith("release-please--")) and (.title | endswith(" " + $v)))
+                | .number' \
             | while read -r pr; do
                 gh pr edit "$pr" --add-label 'autorelease: tagged' --remove-label 'autorelease: pending'
               done
