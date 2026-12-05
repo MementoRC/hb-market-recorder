@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import logging
+from decimal import Decimal
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from decimal import Decimal
 
     from market_recorder.gateway import OrderBookUpdateLike
 
 logger = logging.getLogger(__name__)
+
+_ORDER_PROBE = Decimal(0)
 
 
 class TopOfBook(NamedTuple):
@@ -42,6 +44,9 @@ class L1Book:
         parsed = []
         for price, size in levels:
             hash(price)
+            # best bid/ask use max()/min(): reject prices that cannot be ordered against Decimals
+            # (and NaN, whose comparison raises) before they can corrupt the book
+            price < _ORDER_PROBE  # noqa: B015 - the comparison itself is the validation
             parsed.append((price, size, bool(size == 0)))
         return parsed
 
