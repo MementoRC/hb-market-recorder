@@ -1,4 +1,5 @@
 import asyncio
+import os
 import signal
 import sys
 from pathlib import Path
@@ -7,6 +8,7 @@ from typing import Any
 import pytest
 from data_type_primitives.tape import QuoteRecord, TapeReader, TapeWriter
 
+from market_recorder import writer as writer_mod
 from market_recorder.recorder import Recorder, RecorderFailure
 from market_recorder.writer import RotatingTapeWriter
 from tests.unit.fakes import Clock, D, FakeGateway, LifecycleGateway, Update, ns_of
@@ -98,33 +100,49 @@ def test_transient_quote_failure_is_retried_in_order(
     assert rec.failure is None
 
 
-def test_quote_still_unwritten_at_shutdown_fails_run(
+async def test_quote_still_unwritten_at_shutdown_fails_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rec = make(tmp_path, FakeGateway())
+    gw = FakeGateway()
+    rec = make(tmp_path, gw)
 
     def boom(self: TapeWriter, record: object) -> None:
         raise OSError("disk full")
 
     monkeypatch.setattr(TapeWriter, "write", boom)
-    rec.on_orderbook(PAIR, top("99", "101"))
-    monkeypatch.undo()
-    rec.close_writers()
-    assert rec.failure is not None
-    assert "quotes not written" in rec.failure
+    task = asyncio.create_task(rec.run())
+    await settle()
+    gw.book_cbs[PAIR](top("99", "101"))
+    rec.request_stop()
+    with pytest.raises(RecorderFailure, match="quotes not written"):
+        await asyncio.wait_for(task, 5)
 
 
+def symlink_or_skip(link: Path, target: Path) -> None:
+    """Create a directory symlink, skipping the test where the host cannot (e.g. no privilege)."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+
+@pytest.mark.parametrize("pinned", [True, False])
 @pytest.mark.parametrize("link", ["venue", "pair"])
-def test_symlinked_output_component_is_rejected(tmp_path: Path, link: str) -> None:
+def test_symlinked_output_component_is_rejected(
+    tmp_path: Path, link: str, pinned: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if pinned and not getattr(writer_mod, "PINNED_OPEN", True):
+        pytest.skip("fd-pinned tape creation is not available on this platform")
+    monkeypatch.setattr(writer_mod, "PINNED_OPEN", pinned, raising=False)
     root = tmp_path / "root"
     outside = tmp_path / "outside"
     outside.mkdir()
     root.mkdir()
     if link == "venue":
-        (root / "kraken").symlink_to(outside, target_is_directory=True)
+        symlink_or_skip(root / "kraken", outside)
     else:
         (root / "kraken").mkdir()
-        (root / "kraken" / PAIR).symlink_to(outside, target_is_directory=True)
+        symlink_or_skip(root / "kraken" / PAIR, outside)
     w = RotatingTapeWriter(root, "kraken", PAIR, clock_ns=Clock(T0))
     record = QuoteRecord(
         venue="kraken",

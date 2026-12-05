@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from decimal import Decimal
     from pathlib import Path
+    from types import FrameType
 
     from data_type_primitives.tape import TapeRecord
 
@@ -36,6 +37,7 @@ logger = logging.getLogger(__name__)
 _SIDES = {"BUY": TradeType.BUY, "SELL": TradeType.SELL}
 _TRADE_DEDUPE_WINDOW = 4096
 _PENDING_TRADES_MAX = 256
+_PENDING_QUOTES_MAX = 256
 
 
 class _PendingTrade(NamedTuple):
@@ -94,9 +96,10 @@ class _PairState:
         # trades whose write failed, retried in order before the next trade write; the oldest is
         # dropped (and logged) once ``_PENDING_TRADES_MAX`` are waiting
         self.pending: deque[_PendingTrade] = deque(maxlen=_PENDING_TRADES_MAX)
-        # the quote whose write failed, written before the next different quote; a quote that
-        # could not be retried before being superseded is counted in ``quotes_lost`` (fails the run)
-        self.pending_quote: _PendingQuote | None = None
+        # quotes not yet written, oldest first; one leaves only once written. Retried from the
+        # head on every update; a quote refused by a full queue is counted in ``quotes_lost``
+        # (fails the run), as is any quote still queued at shutdown.
+        self.pending_quotes: deque[_PendingQuote] = deque()
         self.quotes_lost = 0
         self._seen_order: deque[str] = deque()
         # dtp's reader requires seq == previous + 1 per (venue, pair, kind) stream
@@ -233,36 +236,48 @@ class Recorder:
         top = state.book.candidate(update)
         if top is None:
             return True
-        new = _PendingQuote(
-            top,
-            update.recv_ts_ns if update.recv_ts_ns is not None else local_ns,
-            update.exch_ts_ns,
-            update.venue_seq,
-        )
-        old, state.pending_quote = state.pending_quote, None
-        # an earlier quote that never landed is written first, unless this one supersedes it
-        if old is not None and old.top != top and not self._write_quote(pair, state, old):
-            state.quotes_lost += 1
-            state.pending_quote = new
-            return True
-        if not self._write_quote(pair, state, new):
-            state.pending_quote = new
+        queue = state.pending_quotes
+        # a repeat of the newest unwritten quote keeps that quote (and its metadata) queued
+        if not queue or queue[-1].top != top:
+            new = _PendingQuote(
+                top,
+                update.recv_ts_ns if update.recv_ts_ns is not None else local_ns,
+                update.exch_ts_ns,
+                update.venue_seq,
+            )
+            self._quote_record(pair, new, seq=1)  # reject an invalid quote before queueing it
+            if len(queue) >= _PENDING_QUOTES_MAX:
+                state.quotes_lost += 1
+                self._fail(f"pending quote queue full for {pair} ({len(queue)} unwritten)")
+                return True
+            queue.append(new)
+        self._drain_quotes(pair, state)
         return True
 
-    def _write_quote(self, pair: str, state: _PairState, quote: _PendingQuote) -> bool:
-        """Write one quote; on failure forget the last emitted top so the book re-emits."""
-        record = QuoteRecord(
+    def _drain_quotes(self, pair: str, state: _PairState) -> None:
+        """Write queued quotes in order; stop at the first failure (kept for the next attempt)."""
+        while state.pending_quotes:
+            if not self._write_quote(pair, state, state.pending_quotes[0]):
+                return
+            state.pending_quotes.popleft()
+
+    def _quote_record(self, pair: str, quote: _PendingQuote, seq: int) -> QuoteRecord:
+        return QuoteRecord(
             venue=self._venue,
             trading_pair=pair,
             recv_ts_ns=quote.recv_ts_ns,
             exch_ts_ns=quote.exch_ts_ns,
-            seq=state.next_seq("quote"),
+            seq=seq,
             venue_seq=quote.venue_seq,
             bid_price=quote.top.bid_price,
             bid_size=quote.top.bid_size,
             ask_price=quote.top.ask_price,
             ask_size=quote.top.ask_size,
         )
+
+    def _write_quote(self, pair: str, state: _PairState, quote: _PendingQuote) -> bool:
+        """Write one quote; on failure forget the last emitted top so the book re-emits."""
+        record = self._quote_record(pair, quote, state.next_seq("quote"))
         if not self._write(state, record):
             state.book.forget_emitted()
             return False
@@ -363,16 +378,43 @@ class Recorder:
             return True
         return False
 
-    def _install_signals(self, loop: asyncio.AbstractEventLoop) -> list[signal.Signals]:
-        installed: list[signal.Signals] = []
+    def _install_signals(self, loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
+        """Make SIGTERM/SIGINT request a stop; return a callable that undoes it.
+
+        Loops without ``add_signal_handler`` (e.g. Windows Proactor) get a main-thread
+        ``signal.signal`` handler that hands the stop to the loop thread-safely.
+        """
+        on_loop: list[signal.Signals] = []
+        previous: dict[signal.Signals, Any] = {}
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
                 loop.add_signal_handler(sig, self.request_stop)
-            except (NotImplementedError, RuntimeError):  # pragma: no cover - non-unix loops
-                logger.warning("cannot install handler for %s", sig.name)
+            except (NotImplementedError, RuntimeError):
+                self._install_fallback_signal(loop, sig, previous)
             else:
-                installed.append(sig)
-        return installed
+                on_loop.append(sig)
+
+        def restore() -> None:
+            for sig in on_loop:
+                loop.remove_signal_handler(sig)
+            for sig, handler in previous.items():
+                signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
+
+        return restore
+
+    def _install_fallback_signal(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        sig: signal.Signals,
+        previous: dict[signal.Signals, Any],
+    ) -> None:
+        def handler(signum: int, frame: FrameType | None) -> None:
+            loop.call_soon_threadsafe(self.request_stop)
+
+        try:
+            previous[sig] = signal.signal(sig, handler)
+        except (ValueError, OSError):  # not the main thread, or not settable on this platform
+            logger.warning("cannot install handler for %s", sig.name)
 
     async def _watch_stall(self) -> None:
         while True:
@@ -383,33 +425,61 @@ class Recorder:
                 return
 
     async def _setup(self, stack: AsyncExitStack) -> None:
+        """Start the gateway and subscribe, checking for a stop before every acquisition."""
+        if self.stop_event.is_set():
+            return
         await self._start_gateway(stack)
         for pair in self._pairs:
+            if self.stop_event.is_set():
+                return
             book_cm = await self._gateway.subscribe_orderbook(
                 pair, partial(self.on_orderbook, pair)
             )
             await stack.enter_async_context(book_cm)
+            if self.stop_event.is_set():
+                return
             trade_cm = await self._gateway.subscribe_trades(pair, partial(self.on_trade, pair))
             await stack.enter_async_context(trade_cm)
 
     async def _setup_unless_stopped(self, stack: AsyncExitStack) -> bool:
-        """Run setup, abandoning it if a stop is requested first; True if setup completed.
+        """Run setup in THIS task, interrupting it if a stop is requested; True if it completed.
 
-        An abandoned setup is cancelled and awaited, so whatever it already pushed on ``stack`` is
-        unwound by the caller.
+        Subscriptions are entered here and exited by the caller's ``stack`` in the same task, so
+        task-affine contexts and ContextVars unwind correctly. A watcher task cancels this task on
+        a stop request; only that cancellation counts as a clean stop. Any other cancellation of
+        this task propagates, and a CancelledError raised by setup on its own fails the run.
         """
-        setup = asyncio.create_task(self._setup(stack))
-        stopper = asyncio.create_task(self.stop_event.wait())
-        try:
-            await asyncio.wait({setup, stopper}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            stopper.cancel()
-            if not setup.done():
-                await self._cancel(setup)
-        if setup.cancelled():
+        if self.stop_event.is_set():
             return False
-        setup.result()
-        return True
+        run_task = asyncio.current_task()
+        if run_task is None:  # pragma: no cover - run() is always awaited inside a task
+            await self._setup(stack)
+            return not self.stop_event.is_set()
+        interrupted = False
+        in_setup = True
+
+        async def interrupt_on_stop() -> None:
+            nonlocal interrupted
+            await self.stop_event.wait()
+            if in_setup:
+                interrupted = True
+                run_task.cancel()
+
+        watcher = asyncio.create_task(interrupt_on_stop())
+        try:
+            await self._setup(stack)
+        except asyncio.CancelledError:
+            if (run_task.uncancel() if interrupted else run_task.cancelling()) > 0:
+                raise  # cancelled from outside: propagate
+            if not interrupted:
+                self._fail("setup was cancelled without a stop request")
+            return False
+        finally:
+            in_setup = False
+            await self._cancel(watcher)
+        if interrupted:  # setup absorbed the stop cancellation: consume our request
+            run_task.uncancel()
+        return not self.stop_event.is_set()
 
     async def run(self, *, install_signals: bool = False) -> None:
         """Subscribe and record until stopped (``request_stop``, failure or, opt-in, a signal).
@@ -422,7 +492,7 @@ class Recorder:
             RecorderFailure: after cleanup, if the recorder stopped on write failures or a stall.
         """
         loop = asyncio.get_running_loop()
-        signals = self._install_signals(loop) if install_signals else []
+        restore_signals = self._install_signals(loop) if install_signals else None
         watchdog: asyncio.Task[None] | None = None
         try:
             async with AsyncExitStack() as stack:
@@ -438,41 +508,50 @@ class Recorder:
             try:
                 await self._cancel(watchdog)
             finally:
-                for sig in signals:
-                    loop.remove_signal_handler(sig)
+                if restore_signals is not None:
+                    restore_signals()
                 self.close_writers()
         if self.failure is not None:
             raise RecorderFailure(self.failure)
 
     @staticmethod
     async def _cancel(task: asyncio.Task[Any] | None) -> None:
-        """Cancel ``task`` and wait for it, consuming only the task's own CancelledError.
+        """Cancel ``task`` and wait for its cleanup, consuming only the task's own CancelledError.
 
-        If the caller itself is being cancelled, that cancellation propagates.
+        A cancellation of the caller is not forwarded to ``task`` (which could absorb it): the
+        wait goes on until ``task`` is done, then the caller's CancelledError is raised.
         """
-        if task is not None:
-            task.cancel()
+        if task is None:
+            return
+        task.cancel()
+        caller_cancelled = False
+        while not task.done():
             try:
-                await task
+                await asyncio.wait((task,))
             except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
-                    raise
+                caller_cancelled = True
+        if caller_cancelled:
+            raise asyncio.CancelledError
+        if not task.cancelled():
+            task.result()
 
     def close_writers(self) -> None:
         """Final-close every writer. Each is closed even if another fails.
 
-        Trades still pending after the final drain, and any failed file close (even a rotation
-        close that a later write outlived), mark the run failed, as do trades evicted from a full
-        pending buffer. Close errors are logged, not raised: they surface as ``RecorderFailure``
-        from ``run()`` through ``failure``.
+        Quotes and trades still pending after the final drain, and any failed file close (even a
+        rotation close that a later write outlived), mark the run failed, as do trades evicted
+        from a full pending buffer and quotes refused by a full quote queue. Close errors are
+        logged, not raised: they surface as ``RecorderFailure`` from ``run()`` through ``failure``.
         """
         for pair, state in self._states.items():
             if state.evicted:
                 self._fail(f"{state.evicted} trades evicted for {pair} (pending buffer overflow)")
-            if state.quotes_lost or state.pending_quote is not None:
-                lost = state.quotes_lost + (state.pending_quote is not None)
-                self._fail(f"{lost} quotes not written for {pair}")
+            if state.quotes_lost:
+                self._fail(f"{state.quotes_lost} quotes not written for {pair} (queue overflow)")
+            self._drain_quotes(pair, state)  # last chance for quotes that failed earlier
+            if state.pending_quotes:
+                n = len(state.pending_quotes)
+                self._fail(f"{n} quotes not written for {pair} at shutdown")
             if state.pending:
                 self._drain_pending(pair, state)  # last chance for trades that failed earlier
             if state.pending:

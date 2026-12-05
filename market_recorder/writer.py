@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import logging
+import os
 import re
 import time
 from contextlib import ExitStack
@@ -23,6 +26,40 @@ logger = logging.getLogger(__name__)
 
 RECORDER_ID = f"hb-market-recorder {__version__}"
 _UNSAFE = re.compile(r"[^A-Za-z0-9_.-]")
+_FD_DIR = Path("/proc/self/fd")
+
+
+def _pinning_supported() -> bool:
+    return (
+        hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+        and {os.open, os.mkdir, os.stat} <= os.supports_dir_fd
+        and _FD_DIR.is_dir()
+    )
+
+
+# Tape creation through pinned directory fds (Linux). The venue and pair directories are opened
+# one component at a time from the root fd with O_DIRECTORY|O_NOFOLLOW (``mkdir(dir_fd=)`` for
+# missing ones), so no path is re-walked after validation. dtp's TapeWriter only accepts a path,
+# so the tape is created through ``/proc/self/fd/<pair dir fd>/<name>``: the kernel resolves that
+# link to the pinned directory itself, and TapeWriter's exclusive create (O_CREAT|O_EXCL, which
+# never follows a final symlink) refuses an existing name. Without /proc/self/fd, O_NOFOLLOW or
+# dir_fd support (macOS, Windows) the path-based check below is used instead; it still rejects
+# symlinked components but leaves a window between the check and the open.
+PINNED_OPEN = _pinning_supported()
+
+
+def _open_subdir(parent_fd: int, name: str, shown: Path) -> int:
+    """Open (creating if missing) directory ``name`` under ``parent_fd`` without following links."""
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(name, dir_fd=parent_fd)  # mkdir never follows a final symlink
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            msg = f"refusing symlinked or non-directory output path {shown}"
+            raise OSError(exc.errno, msg) from exc
+        raise
 
 
 def sanitize(name: str) -> str:
@@ -88,33 +125,80 @@ class RotatingTapeWriter:
             msg = f"output path {self._dir} resolves outside {self._root}"
             raise OSError(msg)
 
-    def _fresh_path(self, now: datetime) -> Path:
+    def _pin_dir(self) -> int:
+        """Open the stream directory as an fd, walking from the root without following links."""
+        self._root.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self._root, os.O_RDONLY | os.O_DIRECTORY)
+        shown = self._root
+        try:
+            for part in self._dir.relative_to(self._root).parts:
+                shown /= part
+                child = _open_subdir(fd, part, shown)
+                os.close(fd)
+                fd = child
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _fresh_name(self, stamp: str, exists: Callable[[str], bool]) -> str:
+        while True:
+            name = f"{stamp}-{self._counter}{self._suffix}"
+            self._counter += 1
+            if not exists(name):
+                return name
+
+    def _fresh_path(self, stamp: str) -> Path:
+        """Path-based fallback (no fd pinning): validate, then pick an unused name."""
         self._root.mkdir(parents=True, exist_ok=True)
         self._ensure_dir()
-        stamp = now.strftime("%Y%m%dT%H%M%SZ")
-        while True:
-            path = self._dir / f"{stamp}-{self._counter}{self._suffix}"
-            self._counter += 1
-            if not (path.is_symlink() or path.exists()):
-                return path
+        name = self._fresh_name(
+            stamp, lambda n: (self._dir / n).is_symlink() or (self._dir / n).exists()
+        )
+        return self._dir / name
+
+    def _enter(self, target: Path, header: TapeHeader) -> TapeWriter:
+        stack = ExitStack()
+        try:
+            writer = stack.enter_context(TapeWriter(target, header))
+        except BaseException:
+            stack.close()
+            raise
+        self._stack = stack
+        return writer
+
+    def _open_pinned(self, stamp: str, header: TapeHeader) -> tuple[Path, TapeWriter]:
+        dir_fd = self._pin_dir()
+        try:
+
+            def exists(name: str) -> bool:
+                try:
+                    os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return False
+                return True
+
+            name = self._fresh_name(stamp, exists)
+            writer = self._enter(_FD_DIR / str(dir_fd) / name, header)
+        finally:
+            os.close(dir_fd)  # the open file keeps its own reference
+        return self._dir / name, writer
 
     def _open(self) -> TapeWriter:
         now_ns = self._clock_ns()
         now = _utc(now_ns)
-        path = self._fresh_path(now)
+        stamp = now.strftime("%Y%m%dT%H%M%SZ")
         header = TapeHeader(
             created_ts_ns=now_ns,
             recorder=RECORDER_ID,
             venue=self._venue,
             trading_pair=self._pair,
         )
-        stack = ExitStack()
-        try:
-            writer = stack.enter_context(TapeWriter(path, header))
-        except BaseException:
-            stack.close()
-            raise
-        self._stack = stack
+        if PINNED_OPEN:
+            path, writer = self._open_pinned(stamp, header)
+        else:
+            path = self._fresh_path(stamp)
+            writer = self._enter(path, header)
         self._writer = writer
         self._day = now.strftime("%Y%m%d")
         self._opened_mono_ns = self._mono_ns()
