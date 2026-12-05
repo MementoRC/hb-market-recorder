@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,9 +54,11 @@ class RotatingTapeWriter:
         max_bytes: int | None = None,
         rotate_interval_s: float = 0,
         clock_ns: Callable[[], int],
+        monotonic_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
         self._rotate_ns = int(rotate_interval_s * 1_000_000_000)
-        self._opened_ns = 0
+        self._mono_ns = monotonic_ns
+        self._opened_mono_ns = 0
         self.closed = False
         self._dir = Path(out_dir) / sanitize(venue) / sanitize(trading_pair)
         self._venue = venue
@@ -98,7 +101,7 @@ class RotatingTapeWriter:
         self._stack = stack
         self._writer = writer
         self._day = now.strftime("%Y%m%d")
-        self._opened_ns = now_ns
+        self._opened_mono_ns = self._mono_ns()
         self._bytes = len(encode_record(header)) + 1
         self.paths.append(path)
         return writer
@@ -109,7 +112,8 @@ class RotatingTapeWriter:
         now_ns = self._clock_ns()
         if self._day != _utc(now_ns).strftime("%Y%m%d"):
             return True
-        if self._rotate_ns > 0 and now_ns - self._opened_ns >= self._rotate_ns:
+        # interval measured on the monotonic clock: a wall-clock rollback must not stall rotation
+        if self._rotate_ns > 0 and self._mono_ns() - self._opened_mono_ns >= self._rotate_ns:
             return True
         return self._max_bytes is not None and self._bytes > self._max_bytes
 

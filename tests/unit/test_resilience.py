@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -33,7 +34,7 @@ def snap(ask: str = "101") -> Update:
 
 
 def make_writer(tmp_path: Path, clock: Clock, **kw: object) -> RotatingTapeWriter:
-    return RotatingTapeWriter(tmp_path, "kraken", PAIR, clock_ns=clock, **kw)  # type: ignore[arg-type]
+    return RotatingTapeWriter(tmp_path, "kraken", PAIR, clock_ns=clock, monotonic_ns=clock, **kw)  # type: ignore[arg-type]
 
 
 def boom(self: TapeWriter, record: object) -> None:
@@ -148,9 +149,18 @@ def test_parse_pairs_dedupes_in_order() -> None:
     assert parse_pairs("BTC-USD, ETH-USD,BTC-USD,,ETH-USD") == ["BTC-USD", "ETH-USD"]
 
 
-def test_recorder_dedupes_pairs(tmp_path: Path) -> None:
-    rec = Recorder(FakeGateway(), "kraken", [PAIR, PAIR], tmp_path)
-    assert list(rec.written_paths) == [PAIR]
+async def test_recorder_subscribes_once_per_distinct_pair(tmp_path: Path) -> None:
+    gw = FakeGateway()
+    rec = Recorder(gw, "kraken", [PAIR, PAIR, "ETH-USD", PAIR], tmp_path)
+    task = asyncio.create_task(rec.run())
+    await wait_subscribed(gw, 4)
+    rec.request_stop()
+    await asyncio.wait_for(task, 5)
+    subs = [e for e in gw.events if e.startswith("sub:")]
+    assert sorted(subs) == sorted(
+        ["sub:book:BTC-USD", "sub:trades:BTC-USD", "sub:book:ETH-USD", "sub:trades:ETH-USD"]
+    )
+    assert list(rec.written_paths) == [PAIR, "ETH-USD"]
 
 
 def test_failed_write_does_not_consume_seq_or_suppress_next_quote(
@@ -204,7 +214,7 @@ def test_close_writers_closes_all_then_raises_first_error(
 ) -> None:
     rec = Recorder(FakeGateway(), "kraken", ["BTC-USD", "ETH-USD"], tmp_path, clock_ns=Clock(T0))
     rec.on_orderbook("BTC-USD", snap())
-    rec.on_orderbook("ETH-USD", snap())
+    rec.on_orderbook("ETH-USD", replace(snap(), trading_pair="ETH-USD"))
     orig_close = TapeWriter.close
     calls: list[int] = []
 

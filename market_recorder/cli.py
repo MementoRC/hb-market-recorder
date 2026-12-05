@@ -140,6 +140,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ):
         if value < 0:
             parser.error(f"{flag} must be >= 0")
+    if args.max_bytes is not None and args.max_bytes <= 0:
+        parser.error("--max-bytes must be > 0")
     try:
         factory = resolve_factory(args.gateway_factory)
         return asyncio.run(_record(args, factory, pairs))

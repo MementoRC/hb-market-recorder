@@ -28,7 +28,15 @@ def records(rec: Recorder, pair: str = PAIR) -> list[object]:
 
 def test_seq_is_contiguous_per_kind_across_rotation(tmp_path: Path) -> None:
     clock = Clock(T0)
-    rec = Recorder(FakeGateway(), "kraken", [PAIR], tmp_path, clock_ns=clock, rotate_interval_s=60)
+    rec = Recorder(
+        FakeGateway(),
+        "kraken",
+        [PAIR],
+        tmp_path,
+        clock_ns=clock,
+        monotonic_ns=clock,
+        rotate_interval_s=60,
+    )
     for i in range(6):
         rec.on_orderbook(PAIR, snap(str(101 + i)))
         rec.on_trade(PAIR, Trade(exchange_trade_id=f"t{i}"))

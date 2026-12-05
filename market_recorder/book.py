@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import logging
+from decimal import Decimal
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
-    from decimal import Decimal
+    from collections.abc import Sequence
 
     from market_recorder.gateway import OrderBookUpdateLike
 
 logger = logging.getLogger(__name__)
+
+_ORDER_PROBE = Decimal(0)
 
 
 class TopOfBook(NamedTuple):
@@ -34,9 +37,25 @@ class L1Book:
         self._dropped = 0
 
     @staticmethod
-    def _apply_side(side: dict[Decimal, Decimal], levels: list[tuple[Decimal, Decimal]]) -> None:
+    def _parse_side(
+        levels: Sequence[tuple[Decimal, Decimal]],
+    ) -> list[tuple[Decimal, Decimal, bool]]:
+        """Validate every level up front: (price, size, is_delete). Raises before any mutation."""
+        parsed = []
         for price, size in levels:
-            if size == 0:
+            hash(price)
+            # best bid/ask use max()/min(): reject prices that cannot be ordered against Decimals
+            # (and NaN, whose comparison raises) before they can corrupt the book
+            price < _ORDER_PROBE  # noqa: B015 - the comparison itself is the validation
+            parsed.append((price, size, bool(size == 0)))
+        return parsed
+
+    @staticmethod
+    def _apply_side(
+        side: dict[Decimal, Decimal], levels: list[tuple[Decimal, Decimal, bool]]
+    ) -> None:
+        for price, size, delete in levels:
+            if delete:
                 side.pop(price, None)
             else:
                 side[price] = size
@@ -52,6 +71,9 @@ class L1Book:
         pauses quoting: deltas are dropped until the next snapshot rebuilds the book.
         """
         if update.is_snapshot:
+            # parse first: a malformed snapshot must leave the book exactly as it was
+            bids = self._parse_side(update.bids)
+            asks = self._parse_side(update.asks)
             if self._awaiting_snapshot:
                 logger.info(
                     "%s: snapshot received, resuming quotes (%d deltas dropped)",
@@ -75,8 +97,11 @@ class L1Book:
         elif self._awaiting_snapshot:
             self._dropped += 1
             return None
-        self._apply_side(self._bids, list(update.bids))
-        self._apply_side(self._asks, list(update.asks))
+        else:
+            bids = self._parse_side(update.bids)
+            asks = self._parse_side(update.asks)
+        self._apply_side(self._bids, bids)
+        self._apply_side(self._asks, asks)
         if not self._bids or not self._asks:
             self._last = None
             return None
