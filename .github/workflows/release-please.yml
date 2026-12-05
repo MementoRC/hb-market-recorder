@@ -55,11 +55,20 @@ jobs:
 
       # Tagging: runs on a push to main only (the promote); a manual dispatch never
       # tags. Version and notes are read from the promoted commit itself (manifest +
-      # CHANGELOG.md at github.sha). The tag is created on that SHA by gh release create
-      # --target and re-checked afterwards, so a release ships exactly what reached
-      # main. An existing tag must point at the promoted commit or an
-      # ancestor of it (tagged on development, then promoted); anything else fails
-      # before publishing or relabelling. Lookups fail closed: only a 404 / "release
+      # CHANGELOG.md at github.sha). Promotions are development->main MERGE commits,
+      # and that merge commit exists only on main. release-please runs on
+      # development and walks its history to find the last release; a tag on the
+      # main-only merge commit is unreachable from there, so it falls back to
+      # bootstrap-sha and the next release PR re-includes already-released commits.
+      # So the tag goes on the development-side parent (github.sha^2, the
+      # development tip that was merged) instead, after checking that its tree
+      # equals the merge commit's tree (so it ships exactly what reached main).
+      # Fails closed if github.sha is not a 2-parent merge commit (squash/rebase
+      # promotions cannot be tagged safely) or if the trees differ (main carried
+      # extra commits). The tag is created on that parent by gh release create
+      # --target and re-checked afterwards. An existing tag must point at the
+      # development parent or an ancestor of it; anything else fails before
+      # publishing or relabelling. Lookups fail closed: only a 404 / "release
       # not found" counts as absent. Idempotent: a re-run is a no-op.
       - name: Tag the promoted release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted
@@ -71,6 +80,22 @@ jobs:
           set -euo pipefail
           raw='Accept: application/vnd.github.raw'
           err="$RUNNER_TEMP/gh-err"
+
+          # Resolve the tag target: the development parent of the promotion merge.
+          commit_json=$(gh api "repos/$GH_REPO/commits/$SHA")
+          parent_count=$(jq '.parents | length' <<<"$commit_json")
+          if [ "$parent_count" != "2" ]; then
+            echo "::error::promoted commit $SHA has $parent_count parent(s); promotions must be merge commits with exactly 2 parents (a squash or rebase promotion cannot be tagged safely)"
+            exit 1
+          fi
+          TARGET=$(jq -r '.parents[1].sha' <<<"$commit_json")
+          promoted_tree=$(gh api "repos/$GH_REPO/git/commits/$SHA" --jq .tree.sha)
+          target_tree=$(gh api "repos/$GH_REPO/git/commits/$TARGET" --jq .tree.sha)
+          if [ -z "$TARGET" ] || [ -z "$promoted_tree" ] || [ "$promoted_tree" != "$target_tree" ]; then
+            echo "::error::tree of development parent $TARGET ($target_tree) differs from promoted commit $SHA ($promoted_tree); main carried commits that development lacks, so the parent cannot be tagged as this release"
+            exit 1
+          fi
+
           version=$(gh api -H "$raw" "repos/$GH_REPO/contents/.release-please-manifest.json?ref=$SHA" | jq -r '.["."]')
           # SemVer 2.0.0: no leading zeros, non-empty identifiers.
           n='(0|[1-9][0-9]*)'
@@ -96,13 +121,13 @@ jobs:
               return 1
             fi
           }
-          # True if commit $1 is the promoted commit or an ancestor of it.
+          # True if commit $1 is the tag target (development parent) or an ancestor of it.
           on_promoted_history() {
-            [ "$1" = "$SHA" ] && return 0
-            [ "$(gh api "repos/$GH_REPO/compare/$1...$SHA" --jq .status)" = "ahead" ]
+            [ "$1" = "$TARGET" ] && return 0
+            [ "$(gh api "repos/$GH_REPO/compare/$1...$TARGET" --jq .status)" = "ahead" ]
           }
           refuse() {
-            echo "::error::$tag points at $1, which is neither the promoted commit $SHA nor an ancestor of it; refusing to publish or relabel. Move or delete the tag, then re-run."
+            echo "::error::$tag points at $1, which is neither the development parent $TARGET of the promoted commit $SHA nor an ancestor of it; refusing to publish or relabel. Move or delete the tag, then re-run."
             exit 1
           }
 
@@ -127,10 +152,10 @@ jobs:
             else
               notes=(--generate-notes)
             fi
-            # Creates the tag on $SHA when it does not exist yet. --target is ignored
-            # if the tag appeared in the meantime, so the tag is re-checked and the
-            # release withdrawn if it landed anywhere else.
-            gh release create "$tag" --target "$SHA" --title "$tag" "${prerelease[@]}" "${notes[@]}"
+            # Creates the tag on $TARGET (development parent) when it does not exist
+            # yet. --target is ignored if the tag appeared in the meantime, so the
+            # tag is re-checked and the release withdrawn if it landed anywhere else.
+            gh release create "$tag" --target "$TARGET" --title "$tag" "${prerelease[@]}" "${notes[@]}"
             tag_sha=$(tag_commit)
             if [ -z "$tag_sha" ] || ! on_promoted_history "$tag_sha"; then
               gh release delete "$tag" --yes || true
