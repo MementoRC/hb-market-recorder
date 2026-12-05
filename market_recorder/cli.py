@@ -13,13 +13,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from market_recorder.__about__ import __version__
-from market_recorder.recorder import Recorder
+from market_recorder.recorder import Recorder, cancel_and_reap, install_stop_signals
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from market_recorder.gateway import MarketDataGatewayLike
 
+logger = logging.getLogger(__name__)
 
 MAX_INTERVAL_S = 86_400  # upper bound for --stall-timeout / --rotate-interval (1 day)
 
@@ -111,9 +112,49 @@ async def _build_gateway(factory: Callable[[], Any]) -> MarketDataGatewayLike:
     return gateway  # type: ignore[no-any-return]
 
 
-async def _record(args: argparse.Namespace, factory: Callable[[], Any], pairs: list[str]) -> int:
-    gateway = await _build_gateway(factory)
-    recorder = Recorder(
+class _CliStop:
+    """SIGTERM/SIGINT handling owned by the CLI for its whole run, factory phase included.
+
+    A signal sets ``signalled`` and ``event``; once the recorder exists it also asks it to stop.
+    ``_supervise`` reacts to ``event`` by cancelling the CLI task while it awaits the factory.
+    """
+
+    def __init__(self) -> None:
+        self.signalled = False
+        self.event = asyncio.Event()
+        self.building = False  # the CLI task is awaiting the gateway factory
+        self.recorder: Recorder | None = None
+
+    def __call__(self) -> None:
+        self.signalled = True
+        self.event.set()
+        if self.recorder is not None:
+            self.recorder.request_stop()
+
+
+async def _shutdown_gateway(gateway: MarketDataGatewayLike) -> None:
+    stop = getattr(gateway, "stop", None)
+    if callable(stop):
+        await stop()
+
+
+async def _cli_lifecycle(
+    args: argparse.Namespace, factory: Callable[[], Any], pairs: list[str], stop: _CliStop
+) -> None:
+    """Build the gateway, record and shut down, all in THIS task (so a built gateway is released).
+
+    The recorder stops the gateway it ran; a gateway built just as a signal landed (the signal
+    ran inside this task, so it could not cancel the factory) is stopped here instead.
+    """
+    stop.building = True
+    try:
+        gateway = await _build_gateway(factory)
+    finally:
+        stop.building = False
+    if stop.signalled:
+        await _shutdown_gateway(gateway)
+        return
+    stop.recorder = Recorder(
         gateway,
         args.venue,
         pairs,
@@ -123,8 +164,56 @@ async def _record(args: argparse.Namespace, factory: Callable[[], Any], pairs: l
         rotate_interval_s=args.rotate_interval,
         stall_timeout_s=args.stall_timeout,
     )
-    await recorder.run()
+    await stop.recorder.run()
+
+
+async def _supervise(task: asyncio.Task[None], stop: _CliStop) -> bool:
+    """Wait for ``task``; a signal during the factory cancels it. True if this cancelled it."""
+    waiter = asyncio.create_task(stop.event.wait())
+    try:
+        await asyncio.wait((task, waiter), return_when=asyncio.FIRST_COMPLETED)
+        if task.done():
+            return False
+        cancelled = stop.building  # later phases stop through the recorder, not by cancellation
+        if cancelled:
+            task.cancel()
+        await asyncio.wait((task,))
+        return cancelled
+    finally:
+        await cancel_and_reap(waiter)
+
+
+def _exit_code(task: asyncio.Task[None], stop: _CliStop, *, cancelled_for_signal: bool) -> int:
+    """0 only for a signal-owned stop; any other ending of the CLI task raises."""
+    if task.cancelled():
+        if cancelled_for_signal:
+            logger.info("stopped before recording started")
+            return 0
+        if stop.recorder is None:
+            msg = "gateway factory was cancelled"
+            raise FactoryError(msg)
+        msg = "recording was cancelled other than by a signal"
+        raise RuntimeError(msg)
+    task.result()
+    if not stop.signalled:
+        msg = "recording ended without a stop signal"
+        raise RuntimeError(msg)
     return 0
+
+
+async def _record(args: argparse.Namespace, factory: Callable[[], Any], pairs: list[str]) -> int:
+    stop = _CliStop()
+    restore_signals = install_stop_signals(asyncio.get_running_loop(), stop)
+    try:
+        task = asyncio.create_task(_cli_lifecycle(args, factory, pairs, stop))
+        try:
+            cancelled_for_signal = await _supervise(task, stop)
+        except asyncio.CancelledError:
+            await cancel_and_reap(task)
+            raise
+        return _exit_code(task, stop, cancelled_for_signal=cancelled_for_signal)
+    finally:
+        restore_signals()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
