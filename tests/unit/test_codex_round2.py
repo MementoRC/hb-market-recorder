@@ -1,5 +1,4 @@
 import asyncio
-import os
 import signal
 import sys
 from pathlib import Path
@@ -11,7 +10,15 @@ from data_type_primitives.tape import QuoteRecord, TapeReader, TapeWriter
 from market_recorder import writer as writer_mod
 from market_recorder.recorder import Recorder, RecorderFailure
 from market_recorder.writer import RotatingTapeWriter
-from tests.unit.fakes import Clock, D, FakeGateway, LifecycleGateway, Update, ns_of
+from tests.unit.fakes import (
+    Clock,
+    D,
+    FakeGateway,
+    LifecycleGateway,
+    Update,
+    ns_of,
+    symlink_or_skip,
+)
 
 PAIR = "BTC-USD"
 T0 = ns_of(2024, 1, 1, 12)
@@ -116,14 +123,6 @@ async def test_quote_still_unwritten_at_shutdown_fails_run(
     rec.request_stop()
     with pytest.raises(RecorderFailure, match="quotes not written"):
         await asyncio.wait_for(task, 5)
-
-
-def symlink_or_skip(link: Path, target: Path) -> None:
-    """Create a directory symlink, skipping the test where the host cannot (e.g. no privilege)."""
-    try:
-        os.symlink(target, link, target_is_directory=True)
-    except (OSError, NotImplementedError) as exc:
-        pytest.skip(f"symlinks unavailable: {exc}")
 
 
 @pytest.mark.parametrize("pinned", [True, False])

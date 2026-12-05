@@ -35,6 +35,8 @@ class L1Book:
         self._last: TopOfBook | None = None
         self._awaiting_snapshot = False
         self._dropped = 0
+        # bumped on every venue gap: tops from different generations are never the same quote
+        self.generation = 0
 
     @staticmethod
     def _parse_side(
@@ -68,8 +70,11 @@ class L1Book:
         either is always emitted.
 
         A gap carried by a bare delta (``gap_before`` without ``is_snapshot``) empties the book and
-        pauses quoting: deltas are dropped until the next snapshot rebuilds the book.
+        pauses quoting: deltas are dropped until the next snapshot rebuilds the book. Every gap
+        starts a new ``generation``.
         """
+        if update.gap_before:
+            self.generation += 1
         if update.is_snapshot:
             # parse first: a malformed snapshot must leave the book exactly as it was
             try:

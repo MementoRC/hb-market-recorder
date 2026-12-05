@@ -15,7 +15,15 @@ from market_recorder import recorder as recorder_mod
 from market_recorder import writer as writer_mod
 from market_recorder.recorder import Recorder, RecorderFailure
 from market_recorder.writer import RotatingTapeWriter
-from tests.unit.fakes import Clock, D, FakeGateway, LifecycleGateway, Update, ns_of
+from tests.unit.fakes import (
+    Clock,
+    D,
+    FakeGateway,
+    LifecycleGateway,
+    Update,
+    ns_of,
+    symlink_or_skip,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -59,11 +67,7 @@ def test_dir_swap_after_validation_cannot_redirect_tape(
         pytest.skip("fd-pinned tape creation is not available on this platform")
     outside = tmp_path / "outside"
     outside.mkdir()
-    probe = tmp_path / "probe"
-    try:
-        os.symlink(outside, probe, target_is_directory=True)
-    except (OSError, NotImplementedError) as exc:
-        pytest.skip(f"symlinks unavailable: {exc}")
+    symlink_or_skip(tmp_path / "probe", outside)
     root = tmp_path / "root"
     pair_dir = root / "kraken" / PAIR
     pair_dir.mkdir(parents=True)
@@ -78,19 +82,23 @@ def test_dir_swap_after_validation_cannot_redirect_tape(
 
     monkeypatch.setattr(writer_mod, "TapeWriter", SwappingTapeWriter)
     w = RotatingTapeWriter(root, "kraken", PAIR, clock_ns=Clock(T0))
-    w.write(
-        QuoteRecord(
-            venue="kraken",
-            trading_pair=PAIR,
-            recv_ts_ns=T0,
-            seq=1,
-            bid_price=D("1"),
-            bid_size=D("1"),
-            ask_price=D("2"),
-            ask_size=D("1"),
+    # the tape lands in the moved (pinned) directory, which the published path no longer names:
+    # the write fails instead of reporting a pathname that does not identify the tape
+    with pytest.raises(OSError, match="no longer names"):
+        w.write(
+            QuoteRecord(
+                venue="kraken",
+                trading_pair=PAIR,
+                recv_ts_ns=T0,
+                seq=1,
+                bid_price=D("1"),
+                bid_size=D("1"),
+                ask_price=D("2"),
+                ask_size=D("1"),
+            )
         )
-    )
     w.close()
+    assert w.paths == []
     assert list(outside.iterdir()) == []
     assert len(list(moved.iterdir())) == 1
 

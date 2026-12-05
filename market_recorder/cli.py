@@ -13,13 +13,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from market_recorder.__about__ import __version__
-from market_recorder.recorder import Recorder
+from market_recorder.recorder import Recorder, install_stop_signals
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from market_recorder.gateway import MarketDataGatewayLike
 
+logger = logging.getLogger(__name__)
 
 MAX_INTERVAL_S = 86_400  # upper bound for --stall-timeout / --rotate-interval (1 day)
 
@@ -111,19 +112,68 @@ async def _build_gateway(factory: Callable[[], Any]) -> MarketDataGatewayLike:
     return gateway  # type: ignore[no-any-return]
 
 
+class _CliStop:
+    """SIGTERM/SIGINT handling owned by the CLI for its whole run, factory phase included.
+
+    Before the recorder exists a signal cancels the startup task (the factory await); after,
+    it asks the recorder to stop.
+    """
+
+    def __init__(self, task: asyncio.Task[Any]) -> None:
+        self._task = task
+        self.requested = False
+        self.recorder: Recorder | None = None
+
+    def __call__(self) -> None:
+        if self.recorder is not None:
+            self.recorder.request_stop()
+        elif not self.requested:
+            self.requested = True
+            self._task.cancel()
+
+
+async def _build_gateway_unless_stopped(
+    factory: Callable[[], Any], stop: _CliStop, task: asyncio.Task[Any]
+) -> MarketDataGatewayLike | None:
+    """Build the gateway; None if a signal stopped the CLI first (its cancellation consumed)."""
+    try:
+        gateway = await _build_gateway(factory)
+    except asyncio.CancelledError:
+        if not stop.requested:
+            raise
+        task.uncancel()
+        return None
+    if stop.requested:  # the factory absorbed the cancellation
+        task.uncancel()
+        return None
+    return gateway
+
+
 async def _record(args: argparse.Namespace, factory: Callable[[], Any], pairs: list[str]) -> int:
-    gateway = await _build_gateway(factory)
-    recorder = Recorder(
-        gateway,
-        args.venue,
-        pairs,
-        args.out_dir,
-        gzip_enabled=args.gzip,
-        max_bytes=args.max_bytes,
-        rotate_interval_s=args.rotate_interval,
-        stall_timeout_s=args.stall_timeout,
-    )
-    await recorder.run(install_signals=True)
+    task = asyncio.current_task()
+    if task is None:  # pragma: no cover - asyncio.run always runs a task
+        msg = "_record must run inside a task"
+        raise RuntimeError(msg)
+    stop = _CliStop(task)
+    restore_signals = install_stop_signals(asyncio.get_running_loop(), stop)
+    try:
+        gateway = await _build_gateway_unless_stopped(factory, stop, task)
+        if gateway is None:
+            logger.info("stopped before recording started")
+            return 0
+        stop.recorder = Recorder(
+            gateway,
+            args.venue,
+            pairs,
+            args.out_dir,
+            gzip_enabled=args.gzip,
+            max_bytes=args.max_bytes,
+            rotate_interval_s=args.rotate_interval,
+            stall_timeout_s=args.stall_timeout,
+        )
+        await stop.recorder.run()
+    finally:
+        restore_signals()
     return 0
 
 

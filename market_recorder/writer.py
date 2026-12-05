@@ -180,9 +180,31 @@ class RotatingTapeWriter:
 
             name = self._fresh_name(stamp, exists)
             writer = self._enter(_FD_DIR / str(dir_fd) / name, header)
+            created = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         finally:
             os.close(dir_fd)  # the open file keeps its own reference
-        return self._dir / name, writer
+        path = self._dir / name
+        self._check_published(path, created)
+        return path, writer
+
+    @staticmethod
+    def _check_published(path: Path, created: os.stat_result) -> None:
+        """Raise OSError unless ``path`` still names the tape just created in the pinned dir.
+
+        A directory renamed after it was pinned leaves the tape where the directory went, so the
+        published pathname would be missing or name another file. The caller's write fails and
+        closes the tape.
+        """
+        try:
+            published = os.stat(path, follow_symlinks=False)
+        except FileNotFoundError:
+            published = None
+        if published is None or (published.st_dev, published.st_ino) != (
+            created.st_dev,
+            created.st_ino,
+        ):
+            msg = f"output path {path} no longer names the tape created in the pinned directory"
+            raise OSError(errno.ESTALE, msg)
 
     def _open(self) -> TapeWriter:
         now_ns = self._clock_ns()
