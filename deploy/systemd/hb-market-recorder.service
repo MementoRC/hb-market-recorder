@@ -1,0 +1,29 @@
+# Template systemd USER unit for hb-market-recorder.
+# Runs as its own user service, NEVER under the hummingbot rebuild cron.
+#
+# Install (replace the @...@ placeholders):
+#   mkdir -p ~/.config/systemd/user
+#   sed -e 's|@PIXI@|'"$(command -v pixi)"'|' \
+#       -e 's|@INSTALL_DIR@|/path/to/hb-market-recorder|' \
+#       -e 's|@GATEWAY_FACTORY@|my_pkg.gateway:make_gateway|' \
+#       -e 's|@TAPE_DIR@|/path/to/tapes|' \
+#       deploy/systemd/hb-market-recorder.service \
+#     > ~/.config/systemd/user/hb-market-recorder.service
+#   systemctl --user daemon-reload && systemctl --user enable --now hb-market-recorder
+#
+# @PIXI@ is the ABSOLUTE path to the pixi binary (systemd does not search PATH for ExecStart).
+
+[Unit]
+Description=hb-market-recorder (L1 + trades tape recorder)
+
+[Service]
+Type=simple
+WorkingDirectory=@INSTALL_DIR@
+ExecStart=@PIXI@ run --manifest-path @INSTALL_DIR@/pyproject.toml hb-market-recorder record --gateway-factory @GATEWAY_FACTORY@ --out-dir @TAPE_DIR@
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
