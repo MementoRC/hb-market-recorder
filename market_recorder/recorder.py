@@ -8,8 +8,9 @@ import signal
 import time
 from collections import deque
 from contextlib import AsyncExitStack
+from enum import Enum, auto
 from functools import partial
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from data_type_primitives import TradeType
 from data_type_primitives.tape import QuoteRecord, TradeRecord, seconds_to_ns
@@ -18,7 +19,7 @@ from market_recorder.book import L1Book
 from market_recorder.writer import RotatingTapeWriter, sanitize
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from decimal import Decimal
     from pathlib import Path
     from types import FrameType
@@ -38,8 +39,60 @@ _SIDES = {"BUY": TradeType.BUY, "SELL": TradeType.SELL}
 _TRADE_DEDUPE_WINDOW = 4096
 _PENDING_TRADES_MAX = 256
 _PENDING_QUOTES_MAX = 256
-# message of the cancellation the setup watcher sends on a stop; only it counts as a clean stop
-_STOP_CANCEL_MSG = "market-recorder: stop requested during setup"
+
+
+class _Stop(Enum):
+    STOPPED = auto()  # a stop request won the race against a setup await
+
+
+async def _cancel_and_wait(task: asyncio.Future[Any]) -> None:
+    """Cancel ``task`` and wait until it is done.
+
+    A cancellation of the caller is not forwarded to ``task`` (which could absorb it): the wait
+    goes on until ``task`` is done, then the caller's CancelledError is raised.
+    """
+    task.cancel()
+    caller_cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError:
+            caller_cancelled = True
+    if caller_cancelled:
+        raise asyncio.CancelledError
+
+
+async def abandon(task: asyncio.Future[Any]) -> None:
+    """Cancel ``task``, wait for it like ``_cancel_and_wait`` and discard its outcome.
+
+    Whatever ``task`` ends with (a result, an error, a bare or rewritten CancelledError) is
+    absorbed; only a cancellation of the caller is raised.
+    """
+    try:
+        await _cancel_and_wait(task)
+    finally:
+        if not task.cancelled() and task.exception() is not None:
+            logger.debug("abandoned task ended with an error", exc_info=task.exception())
+
+
+async def wait_unless_stopped[T](awaitable: Awaitable[T], stop: asyncio.Event) -> asyncio.Future[T]:
+    """Run ``awaitable`` as a child task; return the child once it is done or ``stop`` is set.
+
+    The calling task is never cancelled to stop it, so a CancelledError raised here is always
+    the caller's own: the child is then cancelled, waited for (its outcome discarded) and the
+    cancellation propagates. The returned child may still be running (``stop`` is set); the
+    caller decides between its outcome and the stop.
+    """
+    child = asyncio.ensure_future(awaitable)
+    stopper = asyncio.ensure_future(stop.wait())
+    try:
+        await asyncio.wait((child, stopper), return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        await abandon(child)
+        raise
+    finally:
+        await abandon(stopper)
+    return child
 
 
 def install_stop_signals(
@@ -48,28 +101,52 @@ def install_stop_signals(
     """Make SIGTERM/SIGINT call ``on_signal`` on ``loop``; return a callable that undoes it.
 
     Loops without ``add_signal_handler`` (e.g. Windows Proactor) get a main-thread
-    ``signal.signal`` handler that hands the call to the loop thread-safely. Undoing restores the
-    previous disposition of each signal (``SIG_IGN``, a Python handler or ``SIG_DFL``).
+    ``signal.signal`` handler that hands the call to the loop thread-safely. Undoing re-installs
+    a callback that was registered with ``loop.add_signal_handler`` before (read from the loop's
+    private ``_signal_handlers``, when it has one) and otherwise restores the previous disposition
+    of each signal (``SIG_IGN``, a Python handler or ``SIG_DFL``).
     """
     on_loop: list[signal.Signals] = []
     previous: dict[signal.Signals, Any] = {}
+    prior_callbacks: dict[signal.Signals, tuple[Callable[..., object], tuple[Any, ...]]] = {}
     for sig in (signal.SIGTERM, signal.SIGINT):
         saved = signal.getsignal(sig)
+        prior = _loop_signal_callback(loop, sig)
         try:
             loop.add_signal_handler(sig, on_signal)
         except (NotImplementedError, RuntimeError):
             _install_fallback_signal(loop, sig, on_signal, previous)
         else:
             on_loop.append(sig)
-            previous[sig] = saved
+            if prior is not None:
+                prior_callbacks[sig] = prior
+            else:
+                previous[sig] = saved
 
     def restore() -> None:
         for sig in on_loop:
             loop.remove_signal_handler(sig)  # resets the disposition to the default
+        for sig, (callback, args) in prior_callbacks.items():
+            loop.add_signal_handler(sig, callback, *args)
         for sig, handler in previous.items():
             signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
 
     return restore
+
+
+def _loop_signal_callback(
+    loop: asyncio.AbstractEventLoop, sig: signal.Signals
+) -> tuple[Callable[..., object], tuple[Any, ...]] | None:
+    """The callback and args ``loop.add_signal_handler`` registered for ``sig``, if any.
+
+    Reads the private ``_signal_handlers`` of asyncio's Unix loops; None when it is missing.
+    """
+    handlers = getattr(loop, "_signal_handlers", None)
+    handle = handlers.get(sig) if isinstance(handlers, dict) else None
+    callback = getattr(handle, "_callback", None)
+    if not callable(callback):
+        return None
+    return callback, tuple(getattr(handle, "_args", None) or ())
 
 
 def _install_fallback_signal(
@@ -109,7 +186,7 @@ class _PendingQuote(NamedTuple):
     recv_ts_ns: int
     exch_ts_ns: int | None
     venue_seq: int | None
-    generation: int  # the book generation (bumped on a gap) the quote was observed in
+    generation: int  # the book generation (bumped on every reset) the quote was observed in
 
 
 def _reject_colliding_pairs(pairs: list[str]) -> None:
@@ -287,7 +364,8 @@ class Recorder:
         queue = state.pending_quotes
         generation = state.book.generation
         # a repeat of the newest unwritten quote keeps that quote (and its metadata) queued, but
-        # only within one book generation: after a gap an equal top is a new observation
+        # only within one book generation: after a snapshot, gap or empty side an equal top is a
+        # new observation
         tail = queue[-1] if queue else None
         if tail is None or tail.top != top or tail.generation != generation:
             new = _PendingQuote(
@@ -440,74 +518,51 @@ class Recorder:
                 self._fail(f"no market data for {idle / 1_000_000_000:.0f}s (stall)")
                 return
 
-    async def _setup(self, stack: AsyncExitStack) -> None:
-        """Start the gateway and subscribe, checking for a stop before every acquisition."""
-        if self.stop_event.is_set():
-            return
-        await self._start_gateway(stack)
+    async def _setup(self, stack: AsyncExitStack) -> bool:
+        """Start the gateway and subscribe; True if setup completed and no stop is pending.
+
+        ``run()`` is never cancelled to stop it: every awaited gateway call that returns a value
+        is raced against ``stop_event`` in a child task (``_race_stop``), so any CancelledError
+        reaching here is a cancellation of ``run()`` and simply propagates. Subscription contexts
+        are entered in THIS task and exited by ``stack`` in the same task, so task-affine contexts
+        and ContextVars unwind correctly. Residual: a context whose ``__aenter__`` itself blocks
+        is not raced, so a stop requested meanwhile waits for it to return.
+        """
+        if self.stop_event.is_set() or not await self._start_gateway(stack):
+            return False
         for pair in self._pairs:
-            if self.stop_event.is_set():
-                return
-            book_cm = await self._gateway.subscribe_orderbook(
-                pair, partial(self.on_orderbook, pair)
-            )
-            if not await self._enter_unless_stopped(stack, book_cm):
-                return
-            trade_cm = await self._gateway.subscribe_trades(pair, partial(self.on_trade, pair))
-            if not await self._enter_unless_stopped(stack, trade_cm):
-                return
+            for subscribe, callback in (
+                (self._gateway.subscribe_orderbook, self.on_orderbook),
+                (self._gateway.subscribe_trades, self.on_trade),
+            ):
+                if self.stop_event.is_set():
+                    return False
+                cm = await self._race_stop(subscribe(pair, partial(callback, pair)))
+                if cm is _Stop.STOPPED or not await self._enter_unless_stopped(stack, cm):
+                    return False
+        return not self.stop_event.is_set()
+
+    async def _race_stop[T](self, awaitable: Awaitable[T]) -> T | Literal[_Stop.STOPPED]:
+        """Await ``awaitable`` in a child task raced against ``stop_event``.
+
+        A stop wins even a tie: the child is cancelled, waited for, and whatever it ends with is
+        absorbed. Otherwise the child's result or exception is taken as-is, except that a child
+        that cancelled itself (nobody cancelled it) fails the run.
+        """
+        child = await wait_unless_stopped(awaitable, self.stop_event)
+        if self.stop_event.is_set():
+            await abandon(child)
+            return _Stop.STOPPED
+        if child.cancelled():
+            self._fail("setup was cancelled other than by a stop request")
+            return _Stop.STOPPED
+        return child.result()
 
     async def _enter_unless_stopped(self, stack: AsyncExitStack, cm: Any) -> bool:
         """Enter ``cm`` unless a stop is pending (it is then abandoned unentered); True to go on."""
         if self.stop_event.is_set():
             return False
         await stack.enter_async_context(cm)
-        return not self.stop_event.is_set()
-
-    async def _setup_unless_stopped(self, stack: AsyncExitStack) -> bool:
-        """Run setup in THIS task, interrupting it if a stop is requested; True if it completed.
-
-        Subscriptions are entered here and exited by the caller's ``stack`` in the same task, so
-        task-affine contexts and ContextVars unwind correctly. A watcher task cancels this task on
-        a stop request, tagged with ``_STOP_CANCEL_MSG``; only that cancellation counts as a clean
-        stop. A caller cancellation propagates, even when setup absorbed it, and any other
-        CancelledError raised by setup fails the run.
-        """
-        if self.stop_event.is_set():
-            return False
-        run_task = asyncio.current_task()
-        if run_task is None:  # pragma: no cover - run() is always awaited inside a task
-            await self._setup(stack)
-            return not self.stop_event.is_set()
-        baseline = run_task.cancelling()
-        interrupted = False
-        in_setup = True
-
-        async def interrupt_on_stop() -> None:
-            nonlocal interrupted
-            await self.stop_event.wait()
-            if in_setup:
-                interrupted = True
-                run_task.cancel(msg=_STOP_CANCEL_MSG)
-
-        watcher = asyncio.create_task(interrupt_on_stop())
-        try:
-            await self._setup(stack)
-        except asyncio.CancelledError as exc:
-            if interrupted:  # our request was delivered here, or overtaken by this error
-                run_task.uncancel()
-            if run_task.cancelling() > baseline:
-                raise  # cancelled by the caller: propagate
-            if not (interrupted and exc.args == (_STOP_CANCEL_MSG,)):
-                self._fail("setup was cancelled other than by a stop request")
-            return False
-        finally:
-            in_setup = False
-            await self._cancel(watcher)
-        if interrupted:  # setup absorbed the stop cancellation: consume our request
-            run_task.uncancel()
-        if run_task.cancelling() > baseline:  # setup absorbed a caller cancellation
-            raise asyncio.CancelledError
         return not self.stop_event.is_set()
 
     async def run(self, *, install_signals: bool = False) -> None:
@@ -526,7 +581,7 @@ class Recorder:
         watchdog: asyncio.Task[None] | None = None
         try:
             async with AsyncExitStack() as stack:
-                if await self._setup_unless_stopped(stack):
+                if await self._setup(stack):
                     logger.info("recording %s %s", self._venue, ",".join(self._pairs))
                     self._last_event_ns = self._mono_ns()
                     if self._stall_ns > 0:
@@ -553,15 +608,7 @@ class Recorder:
         """
         if task is None:
             return
-        task.cancel()
-        caller_cancelled = False
-        while not task.done():
-            try:
-                await asyncio.wait((task,))
-            except asyncio.CancelledError:
-                caller_cancelled = True
-        if caller_cancelled:
-            raise asyncio.CancelledError
+        await _cancel_and_wait(task)
         if not task.cancelled():
             task.result()
 
@@ -597,21 +644,37 @@ class Recorder:
             if state.writer.close_failures:
                 self._fail(f"{state.writer.close_failures} tape close failures for {pair}")
 
-    async def _start_gateway(self, stack: AsyncExitStack) -> None:
+    async def _start_gateway(self, stack: AsyncExitStack) -> bool:
+        """Start the gateway (raced against a stop); True if setup may go on.
+
+        start() may have acquired resources before failing or being interrupted by a stop, so
+        the gateway is stopped then too. That cleanup runs in this task and is not raced: a stop
+        requested meanwhile cannot interrupt it, and a startup error is re-raised unchanged.
+        """
         start = getattr(self._gateway, "start", None)
         stop = getattr(self._gateway, "stop", None)
         if callable(start):
             try:
-                await start()
+                started = await self._race_stop(start())
             except BaseException:
-                # start() may have acquired resources before failing (or being interrupted by a
-                # stop): release them. A failed release fails the run even if this was a stop.
-                if callable(stop):
-                    try:
-                        await stop()
-                    except Exception:
-                        logger.exception("gateway stop after failed start also failed")
-                        self._fail("gateway stop after an interrupted or failed start failed")
+                await self._stop_after_failed_start(stop)
                 raise
+            if started is _Stop.STOPPED:
+                await self._stop_after_failed_start(stop)
+                return False
         if callable(stop):
             stack.push_async_callback(stop)
+        return True
+
+    async def _stop_after_failed_start(self, stop: Any) -> None:
+        """Release what an interrupted or failed start() acquired; a failed stop fails the run.
+
+        Not raced against a stop and never cancelled internally.
+        """
+        if not callable(stop):
+            return
+        try:
+            await stop()
+        except Exception:
+            logger.exception("gateway stop after failed start also failed")
+            self._fail("gateway stop after an interrupted or failed start failed")

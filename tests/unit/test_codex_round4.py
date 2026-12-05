@@ -65,7 +65,8 @@ async def settle() -> None:
         await asyncio.sleep(0)
 
 
-# A. an independent cancellation racing a stop is not a clean stop
+# A. a stop wins a tie with an independent cancellation of the raced setup await (round 5:
+# setup awaits run in a child task, so whatever the child ends with is absorbed after a stop)
 
 
 class IndependentlyCancelledTrades(FakeGateway):
@@ -77,16 +78,16 @@ class IndependentlyCancelledTrades(FakeGateway):
         return await super().subscribe_trades(trading_pair, callback)
 
 
-async def test_independent_cancel_racing_stop_fails_run(tmp_path: Path) -> None:
+async def test_independent_cancel_racing_stop_is_clean_stop(tmp_path: Path) -> None:
     gw = IndependentlyCancelledTrades()
     rec = make(tmp_path, gw)
     task = asyncio.create_task(rec.run())
     await settle()
     assert gw.fut is not None
-    rec.request_stop()  # the watcher wakes first and requests its cancellation ...
-    gw.fut.cancel()  # ... but setup is woken by an unrelated cancellation
-    with pytest.raises(RecorderFailure, match="cancelled"):
-        await asyncio.wait_for(task, 5)
+    rec.request_stop()
+    gw.fut.cancel()  # an unrelated cancellation lands in the same loop iteration
+    await asyncio.wait_for(task, 5)
+    assert rec.failure is None
     assert gw.events == ["sub:book:BTC-USD", "unsub:book:BTC-USD"]
 
 
@@ -228,12 +229,8 @@ async def test_caller_cancel_absorbed_by_setup_propagates(tmp_path: Path) -> Non
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 2)
     assert task.cancelled()
-    assert gw.events == [
-        "sub:book:BTC-USD",
-        "sub:trades:BTC-USD",
-        "unsub:trades:BTC-USD",
-        "unsub:book:BTC-USD",
-    ]
+    # round 5: the absorbing subscribe ran in a child task; its late result is never entered
+    assert gw.events == ["sub:book:BTC-USD", "unsub:book:BTC-USD"]
 
 
 # H. a failing gateway stop after a stop-cancelled start fails the run

@@ -13,7 +13,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from market_recorder.__about__ import __version__
-from market_recorder.recorder import Recorder, install_stop_signals
+from market_recorder.recorder import (
+    Recorder,
+    abandon,
+    install_stop_signals,
+    wait_unless_stopped,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -115,49 +120,47 @@ async def _build_gateway(factory: Callable[[], Any]) -> MarketDataGatewayLike:
 class _CliStop:
     """SIGTERM/SIGINT handling owned by the CLI for its whole run, factory phase included.
 
-    Before the recorder exists a signal cancels the startup task (the factory await); after,
-    it asks the recorder to stop.
+    Before the recorder exists a signal sets ``signalled`` (the factory await is raced against
+    it; nothing is cancelled); after, it asks the recorder to stop.
     """
 
-    def __init__(self, task: asyncio.Task[Any]) -> None:
-        self._task = task
-        self.requested = False
+    def __init__(self) -> None:
+        self.signalled = asyncio.Event()
         self.recorder: Recorder | None = None
 
     def __call__(self) -> None:
         if self.recorder is not None:
             self.recorder.request_stop()
-        elif not self.requested:
-            self.requested = True
-            self._task.cancel()
+        else:
+            self.signalled.set()
 
 
 async def _build_gateway_unless_stopped(
-    factory: Callable[[], Any], stop: _CliStop, task: asyncio.Task[Any]
+    factory: Callable[[], Any], stop: _CliStop
 ) -> MarketDataGatewayLike | None:
-    """Build the gateway; None if a signal stopped the CLI first (its cancellation consumed)."""
-    try:
-        gateway = await _build_gateway(factory)
-    except asyncio.CancelledError:
-        if not stop.requested:
-            raise
-        task.uncancel()
+    """Build the gateway in a child task raced against a signal; None if the signal stopped it.
+
+    A factory still running when the signal lands is cancelled and its outcome discarded. One
+    that already finished keeps its outcome: a failure (a self-cancellation included) is
+    raised, a gateway is dropped because the signal asked to stop. A cancellation of the caller
+    propagates.
+    """
+    child = await wait_unless_stopped(_build_gateway(factory), stop.signalled)
+    if not child.done():
+        await abandon(child)
         return None
-    if stop.requested:  # the factory absorbed the cancellation
-        task.uncancel()
-        return None
-    return gateway
+    if child.cancelled():
+        msg = "gateway factory was cancelled"
+        raise FactoryError(msg)
+    gateway = child.result()
+    return None if stop.signalled.is_set() else gateway
 
 
 async def _record(args: argparse.Namespace, factory: Callable[[], Any], pairs: list[str]) -> int:
-    task = asyncio.current_task()
-    if task is None:  # pragma: no cover - asyncio.run always runs a task
-        msg = "_record must run inside a task"
-        raise RuntimeError(msg)
-    stop = _CliStop(task)
+    stop = _CliStop()
     restore_signals = install_stop_signals(asyncio.get_running_loop(), stop)
     try:
-        gateway = await _build_gateway_unless_stopped(factory, stop, task)
+        gateway = await _build_gateway_unless_stopped(factory, stop)
         if gateway is None:
             logger.info("stopped before recording started")
             return 0

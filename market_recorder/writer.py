@@ -113,12 +113,20 @@ class RotatingTapeWriter:
         self.paths: list[Path] = []
 
     def _ensure_dir(self) -> None:
-        """Create the stream directory, refusing symlinked components below the output root."""
+        """Create the stream directory, refusing symlinked or junctioned components below the root.
+
+        ``Path.is_junction`` (Python 3.12+) catches Windows junctions, which ``is_symlink`` misses
+        and which may point at another directory inside the root.
+        """
         current = self._root
         for part in self._dir.relative_to(self._root).parts:
             current /= part
-            if current.is_symlink():
-                msg = f"refusing symlinked output path {current} (must stay under {self._root})"
+            is_junction = getattr(current, "is_junction", None)
+            if current.is_symlink() or (callable(is_junction) and is_junction()):
+                msg = (
+                    f"refusing symlinked or junctioned output path {current}"
+                    f" (must stay under {self._root})"
+                )
                 raise OSError(msg)
             current.mkdir(exist_ok=True)
         if not self._dir.resolve().is_relative_to(self._root.resolve()):
@@ -180,20 +188,34 @@ class RotatingTapeWriter:
 
             name = self._fresh_name(stamp, exists)
             writer = self._enter(_FD_DIR / str(dir_fd) / name, header)
-            created = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         finally:
             os.close(dir_fd)  # the open file keeps its own reference
         path = self._dir / name
-        self._check_published(path, created)
+        self._check_published(path, self._opened_identity(writer))
         return path, writer
 
     @staticmethod
-    def _check_published(path: Path, created: os.stat_result) -> None:
-        """Raise OSError unless ``path`` still names the tape just created in the pinned dir.
+    def _opened_identity(writer: TapeWriter) -> os.stat_result:
+        """``fstat`` of the descriptor ``writer`` actually writes to.
 
-        A directory renamed after it was pinned leaves the tape where the directory went, so the
-        published pathname would be missing or name another file. The caller's write fails and
-        closes the tape.
+        dtp's TapeWriter only takes a path and always creates the file itself (O_EXCL, so it
+        cannot be handed a file we opened), so its open descriptor is read from the private
+        ``_fh``; ``fileno()`` reaches the raw file through gzip too.
+        """
+        fh = getattr(writer, "_fh", None)
+        fileno = getattr(fh, "fileno", None)
+        if not callable(fileno):
+            msg = "cannot identify the open tape: TapeWriter exposes no file descriptor"
+            raise OSError(errno.EBADF, msg)
+        return os.fstat(fileno())
+
+    @staticmethod
+    def _check_published(path: Path, created: os.stat_result) -> None:
+        """Raise OSError unless ``path`` still names the open tape (``created`` is its fstat).
+
+        A directory renamed after it was pinned leaves the tape where the directory went, and a
+        replaced directory entry names another file, so the published pathname would be missing
+        or wrong. The caller's write fails and closes the tape.
         """
         try:
             published = os.stat(path, follow_symlinks=False)

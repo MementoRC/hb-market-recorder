@@ -133,8 +133,9 @@ def test_same_top_update_keeps_original_quote_metadata(
     with monkeypatch.context() as m:
         m.setattr(TapeWriter, "write", boom)
         rec.on_orderbook(PAIR, top("99", "101", recv_ts_ns=10))
-        rec.on_orderbook(PAIR, top("99", "101", recv_ts_ns=20))
-    rec.on_orderbook(PAIR, top("99", "101", recv_ts_ns=30))  # retries the queued original
+        # deltas that leave the top unchanged (a fresh snapshot would be a new observation)
+        rec.on_orderbook(PAIR, Update(bids=[(D("99"), D("1"))], recv_ts_ns=20))
+    rec.on_orderbook(PAIR, Update(bids=[(D("99"), D("1"))], recv_ts_ns=30))  # retries the original
     rec.close_writers()
     assert [(r.bid_price, r.recv_ts_ns) for r in quotes(rec)] == [(D("99"), 10)]
     assert rec.failure is None
