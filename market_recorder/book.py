@@ -125,6 +125,10 @@ class L1Book:
         """Record that ``top`` was written."""
         self._last = top
 
+    def forget_emitted(self) -> None:
+        """Forget the last emitted top (its successor failed to land), so the next quote emits."""
+        self._last = None
+
     def apply(self, update: OrderBookUpdateLike) -> TopOfBook | None:
         """``candidate`` + ``mark_emitted`` in one step (for callers that cannot fail to emit)."""
         top = self.candidate(update)

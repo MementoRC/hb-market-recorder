@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import signal
 import time
 from collections import deque
 from contextlib import AsyncExitStack
 from functools import partial
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from data_type_primitives import TradeType
 from data_type_primitives.tape import QuoteRecord, TradeRecord, seconds_to_ns
@@ -25,6 +24,7 @@ if TYPE_CHECKING:
 
     from data_type_primitives.tape import TapeRecord
 
+    from market_recorder.book import TopOfBook
     from market_recorder.gateway import (
         MarketDataGatewayLike,
         OrderBookUpdateLike,
@@ -51,6 +51,15 @@ class _PendingTrade(NamedTuple):
     price: Decimal
     size: Decimal
     side: TradeType
+
+
+class _PendingQuote(NamedTuple):
+    """A top-of-book quote whose write failed, snapshotted so it can be retried in order."""
+
+    top: TopOfBook
+    recv_ts_ns: int
+    exch_ts_ns: int | None
+    venue_seq: int | None
 
 
 def _reject_colliding_pairs(pairs: list[str]) -> None:
@@ -85,6 +94,10 @@ class _PairState:
         # trades whose write failed, retried in order before the next trade write; the oldest is
         # dropped (and logged) once ``_PENDING_TRADES_MAX`` are waiting
         self.pending: deque[_PendingTrade] = deque(maxlen=_PENDING_TRADES_MAX)
+        # the quote whose write failed, written before the next different quote; a quote that
+        # could not be retried before being superseded is counted in ``quotes_lost`` (fails the run)
+        self.pending_quote: _PendingQuote | None = None
+        self.quotes_lost = 0
         self._seen_order: deque[str] = deque()
         # dtp's reader requires seq == previous + 1 per (venue, pair, kind) stream
         self._seq = {"quote": 0, "trade": 0}
@@ -220,21 +233,41 @@ class Recorder:
         top = state.book.candidate(update)
         if top is None:
             return True
+        new = _PendingQuote(
+            top,
+            update.recv_ts_ns if update.recv_ts_ns is not None else local_ns,
+            update.exch_ts_ns,
+            update.venue_seq,
+        )
+        old, state.pending_quote = state.pending_quote, None
+        # an earlier quote that never landed is written first, unless this one supersedes it
+        if old is not None and old.top != top and not self._write_quote(pair, state, old):
+            state.quotes_lost += 1
+            state.pending_quote = new
+            return True
+        if not self._write_quote(pair, state, new):
+            state.pending_quote = new
+        return True
+
+    def _write_quote(self, pair: str, state: _PairState, quote: _PendingQuote) -> bool:
+        """Write one quote; on failure forget the last emitted top so the book re-emits."""
         record = QuoteRecord(
             venue=self._venue,
             trading_pair=pair,
-            recv_ts_ns=update.recv_ts_ns if update.recv_ts_ns is not None else local_ns,
-            exch_ts_ns=update.exch_ts_ns,
+            recv_ts_ns=quote.recv_ts_ns,
+            exch_ts_ns=quote.exch_ts_ns,
             seq=state.next_seq("quote"),
-            venue_seq=update.venue_seq,
-            bid_price=top.bid_price,
-            bid_size=top.bid_size,
-            ask_price=top.ask_price,
-            ask_size=top.ask_size,
+            venue_seq=quote.venue_seq,
+            bid_price=quote.top.bid_price,
+            bid_size=quote.top.bid_size,
+            ask_price=quote.top.ask_price,
+            ask_size=quote.top.ask_size,
         )
-        if self._write(state, record):
-            state.book.mark_emitted(top)
-            state.commit("quote", record.seq)
+        if not self._write(state, record):
+            state.book.forget_emitted()
+            return False
+        state.book.mark_emitted(quote.top)
+        state.commit("quote", record.seq)
         return True
 
     def on_trade(self, pair: str, event: TradeEventLike) -> None:
@@ -349,48 +382,82 @@ class Recorder:
                 self._fail(f"no market data for {idle / 1_000_000_000:.0f}s (stall)")
                 return
 
-    async def run(self) -> None:
-        """Subscribe and record until stopped (SIGTERM/SIGINT, ``request_stop`` or failure).
+    async def _setup(self, stack: AsyncExitStack) -> None:
+        await self._start_gateway(stack)
+        for pair in self._pairs:
+            book_cm = await self._gateway.subscribe_orderbook(
+                pair, partial(self.on_orderbook, pair)
+            )
+            await stack.enter_async_context(book_cm)
+            trade_cm = await self._gateway.subscribe_trades(pair, partial(self.on_trade, pair))
+            await stack.enter_async_context(trade_cm)
+
+    async def _setup_unless_stopped(self, stack: AsyncExitStack) -> bool:
+        """Run setup, abandoning it if a stop is requested first; True if setup completed.
+
+        An abandoned setup is cancelled and awaited, so whatever it already pushed on ``stack`` is
+        unwound by the caller.
+        """
+        setup = asyncio.create_task(self._setup(stack))
+        stopper = asyncio.create_task(self.stop_event.wait())
+        try:
+            await asyncio.wait({setup, stopper}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stopper.cancel()
+            if not setup.done():
+                await self._cancel(setup)
+        if setup.cancelled():
+            return False
+        setup.result()
+        return True
+
+    async def run(self, *, install_signals: bool = False) -> None:
+        """Subscribe and record until stopped (``request_stop``, failure or, opt-in, a signal).
+
+        ``install_signals`` makes SIGTERM/SIGINT request a stop for the duration of the run; it
+        is for the CLI, which owns the process. Library callers leave it off and call
+        ``request_stop()``.
 
         Raises:
             RecorderFailure: after cleanup, if the recorder stopped on write failures or a stall.
         """
         loop = asyncio.get_running_loop()
-        signals = self._install_signals(loop)
+        signals = self._install_signals(loop) if install_signals else []
         watchdog: asyncio.Task[None] | None = None
         try:
             async with AsyncExitStack() as stack:
-                await self._start_gateway(stack)
-                for pair in self._pairs:
-                    book_cm = await self._gateway.subscribe_orderbook(
-                        pair, partial(self.on_orderbook, pair)
-                    )
-                    await stack.enter_async_context(book_cm)
-                    trade_cm = await self._gateway.subscribe_trades(
-                        pair, partial(self.on_trade, pair)
-                    )
-                    await stack.enter_async_context(trade_cm)
-                logger.info("recording %s %s", self._venue, ",".join(self._pairs))
-                self._last_event_ns = self._mono_ns()
-                if self._stall_ns > 0:
-                    watchdog = asyncio.create_task(self._watch_stall())
-                await self.stop_event.wait()
-                # before teardown: a slow unsubscribe/gateway stop must not read as a stall
-                await self._cancel(watchdog)
+                if await self._setup_unless_stopped(stack):
+                    logger.info("recording %s %s", self._venue, ",".join(self._pairs))
+                    self._last_event_ns = self._mono_ns()
+                    if self._stall_ns > 0:
+                        watchdog = asyncio.create_task(self._watch_stall())
+                    await self.stop_event.wait()
+                    # before teardown: a slow unsubscribe/gateway stop must not read as a stall
+                    await self._cancel(watchdog)
         finally:
-            await self._cancel(watchdog)
-            for sig in signals:
-                loop.remove_signal_handler(sig)
-            self.close_writers()
+            try:
+                await self._cancel(watchdog)
+            finally:
+                for sig in signals:
+                    loop.remove_signal_handler(sig)
+                self.close_writers()
         if self.failure is not None:
             raise RecorderFailure(self.failure)
 
     @staticmethod
-    async def _cancel(task: asyncio.Task[None] | None) -> None:
+    async def _cancel(task: asyncio.Task[Any] | None) -> None:
+        """Cancel ``task`` and wait for it, consuming only the task's own CancelledError.
+
+        If the caller itself is being cancelled, that cancellation propagates.
+        """
         if task is not None:
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await task
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
 
     def close_writers(self) -> None:
         """Final-close every writer. Each is closed even if another fails.
@@ -403,6 +470,9 @@ class Recorder:
         for pair, state in self._states.items():
             if state.evicted:
                 self._fail(f"{state.evicted} trades evicted for {pair} (pending buffer overflow)")
+            if state.quotes_lost or state.pending_quote is not None:
+                lost = state.quotes_lost + (state.pending_quote is not None)
+                self._fail(f"{lost} quotes not written for {pair}")
             if state.pending:
                 self._drain_pending(pair, state)  # last chance for trades that failed earlier
             if state.pending:

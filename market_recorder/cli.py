@@ -123,7 +123,7 @@ async def _record(args: argparse.Namespace, factory: Callable[[], Any], pairs: l
         rotate_interval_s=args.rotate_interval,
         stall_timeout_s=args.stall_timeout,
     )
-    await recorder.run()
+    await recorder.run(install_signals=True)
     return 0
 
 

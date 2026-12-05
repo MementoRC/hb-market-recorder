@@ -61,7 +61,8 @@ class RotatingTapeWriter:
         self._opened_mono_ns = 0
         self.closed = False
         self.close_failures = 0  # file closes that raised; buffered records may have been lost
-        self._dir = Path(out_dir) / sanitize(venue) / sanitize(trading_pair)
+        self._root = Path(out_dir)
+        self._dir = self._root / sanitize(venue) / sanitize(trading_pair)
         self._venue = venue
         self._pair = trading_pair
         self._suffix = ".jsonl.gz" if gzip_enabled else ".jsonl"
@@ -74,13 +75,27 @@ class RotatingTapeWriter:
         self._bytes = 0
         self.paths: list[Path] = []
 
+    def _ensure_dir(self) -> None:
+        """Create the stream directory, refusing symlinked components below the output root."""
+        current = self._root
+        for part in self._dir.relative_to(self._root).parts:
+            current /= part
+            if current.is_symlink():
+                msg = f"refusing symlinked output path {current} (must stay under {self._root})"
+                raise OSError(msg)
+            current.mkdir(exist_ok=True)
+        if not self._dir.resolve().is_relative_to(self._root.resolve()):
+            msg = f"output path {self._dir} resolves outside {self._root}"
+            raise OSError(msg)
+
     def _fresh_path(self, now: datetime) -> Path:
-        self._dir.mkdir(parents=True, exist_ok=True)
+        self._root.mkdir(parents=True, exist_ok=True)
+        self._ensure_dir()
         stamp = now.strftime("%Y%m%dT%H%M%SZ")
         while True:
             path = self._dir / f"{stamp}-{self._counter}{self._suffix}"
             self._counter += 1
-            if not path.exists():
+            if not (path.is_symlink() or path.exists()):
                 return path
 
     def _open(self) -> TapeWriter:
