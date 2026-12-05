@@ -77,6 +77,24 @@ async def test_pending_trades_at_shutdown_fail_the_run(
     assert "1 trades" in caplog.text
 
 
+def test_evicted_pending_trades_fail_the_run_even_after_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = Recorder(
+        FakeGateway(), "kraken", [PAIR], tmp_path, clock_ns=Clock(T0), max_write_failures=10_000
+    )
+    with monkeypatch.context() as m:
+        m.setattr(TapeWriter, "write", boom)
+        for i in range(257):  # buffer holds 256: the oldest is evicted
+            rec.on_trade(PAIR, Trade(exchange_trade_id=f"t{i}"))
+    rec.on_trade(PAIR, Trade(exchange_trade_id="recovered"))  # writes recover, buffer drains
+    assert not rec._states[PAIR].pending
+    assert rec.failure is None
+    rec.close_writers()
+    assert rec.failure is not None
+    assert "evicted" in rec.failure
+
+
 async def test_slow_gateway_stop_is_not_a_stall(tmp_path: Path) -> None:
     clock = Clock(T0)
 
@@ -136,3 +154,15 @@ def test_non_finite_intervals_are_rejected_before_factory(
         main(argv)
     assert exc.value.code == 2
     assert "must be >= 0" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--stall-timeout", "--rotate-interval"])
+@pytest.mark.parametrize("value", ["1e300", "86401"])
+def test_huge_intervals_are_rejected_before_factory(
+    flag: str, value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["record", "--gateway-factory", "no_such_module_xyz:make", "--pairs", PAIR, flag, value]
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    assert exc.value.code == 2
+    assert "<= 86400" in capsys.readouterr().err

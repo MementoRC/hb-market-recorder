@@ -209,8 +209,8 @@ async def test_success_resets_failure_counter(
     rec.close_writers()
 
 
-def test_close_writers_closes_all_then_raises_first_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_close_writers_closes_all_then_records_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     rec = Recorder(FakeGateway(), "kraken", ["BTC-USD", "ETH-USD"], tmp_path, clock_ns=Clock(T0))
     rec.on_orderbook("BTC-USD", snap())
@@ -224,9 +224,12 @@ def test_close_writers_closes_all_then_raises_first_error(
         raise RuntimeError(f"close {len(calls)}")
 
     monkeypatch.setattr(TapeWriter, "close", bad_close)
-    with pytest.raises(RuntimeError, match="close 1"):
-        rec.close_writers()
+    with caplog.at_level(logging.ERROR):
+        rec.close_writers()  # does not propagate the raw close exception
     assert len(calls) == 2
+    assert rec.failure is not None
+    assert "tape close failed" in rec.failure
+    assert any(r.exc_info for r in caplog.records)
 
 
 async def test_stall_stops_run_with_failure(tmp_path: Path) -> None:

@@ -80,6 +80,7 @@ class _PairState:
         self.book = L1Book(pair)
         self.writer = writer
         self.failures = 0
+        self.evicted = 0  # trades dropped from a full pending buffer (data loss, fails the run)
         self.seen_trades: set[str] = set()
         # trades whose write failed, retried in order before the next trade write; the oldest is
         # dropped (and logged) once ``_PENDING_TRADES_MAX`` are waiting
@@ -281,6 +282,7 @@ class Recorder:
         # Intentional: trades are written synchronously from the callback (there is no background
         # task), so each new trade also retries earlier failed writes, in order, before itself.
         if len(state.pending) == state.pending.maxlen:
+            state.evicted += 1
             logger.error("pending trade buffer full for %s %s: dropping oldest", self._venue, pair)
         state.pending.append(pending)
         self._drain_pending(pair, state)
@@ -394,13 +396,13 @@ class Recorder:
         """Final-close every writer. Each is closed even if another fails.
 
         Trades still pending after the final drain, and any failed file close (even a rotation
-        close that a later write outlived), mark the run failed.
-
-        Raises:
-            Exception: the first close error, after all writers were closed.
+        close that a later write outlived), mark the run failed, as do trades evicted from a full
+        pending buffer. Close errors are logged, not raised: they surface as ``RecorderFailure``
+        from ``run()`` through ``failure``.
         """
-        first: Exception | None = None
         for pair, state in self._states.items():
+            if state.evicted:
+                self._fail(f"{state.evicted} trades evicted for {pair} (pending buffer overflow)")
             if state.pending:
                 self._drain_pending(pair, state)  # last chance for trades that failed earlier
             if state.pending:
@@ -410,13 +412,11 @@ class Recorder:
                 self._fail(f"{len(state.pending)} trades not written for {pair} at shutdown")
             try:
                 state.writer.close()
-            except Exception as exc:
+            except Exception:
                 logger.exception("closing tape for %s %s failed", self._venue, pair)
-                first = first or exc
+                self._fail(f"tape close failed for {pair}")
             if state.writer.close_failures:
                 self._fail(f"{state.writer.close_failures} tape close failures for {pair}")
-        if first is not None:
-            raise first
 
     async def _start_gateway(self, stack: AsyncExitStack) -> None:
         start = getattr(self._gateway, "start", None)
