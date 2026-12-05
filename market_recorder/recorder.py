@@ -373,19 +373,28 @@ class Recorder:
                 if self._stall_ns > 0:
                     watchdog = asyncio.create_task(self._watch_stall())
                 await self.stop_event.wait()
+                # before teardown: a slow unsubscribe/gateway stop must not read as a stall
+                await self._cancel(watchdog)
         finally:
-            if watchdog is not None:
-                watchdog.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await watchdog
+            await self._cancel(watchdog)
             for sig in signals:
                 loop.remove_signal_handler(sig)
             self.close_writers()
         if self.failure is not None:
             raise RecorderFailure(self.failure)
 
+    @staticmethod
+    async def _cancel(task: asyncio.Task[None] | None) -> None:
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
     def close_writers(self) -> None:
         """Final-close every writer. Each is closed even if another fails.
+
+        Trades still pending after the final drain, and any failed file close (even a rotation
+        close that a later write outlived), mark the run failed.
 
         Raises:
             Exception: the first close error, after all writers were closed.
@@ -394,11 +403,18 @@ class Recorder:
         for pair, state in self._states.items():
             if state.pending:
                 self._drain_pending(pair, state)  # last chance for trades that failed earlier
+            if state.pending:
+                logger.error(
+                    "%d trades for %s %s were never written", len(state.pending), self._venue, pair
+                )
+                self._fail(f"{len(state.pending)} trades not written for {pair} at shutdown")
             try:
                 state.writer.close()
             except Exception as exc:
                 logger.exception("closing tape for %s %s failed", self._venue, pair)
                 first = first or exc
+            if state.writer.close_failures:
+                self._fail(f"{state.writer.close_failures} tape close failures for {pair}")
         if first is not None:
             raise first
 

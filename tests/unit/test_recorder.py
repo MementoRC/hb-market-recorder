@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import signal
+import sys
 from pathlib import Path
 
 import pytest
@@ -249,6 +250,7 @@ async def test_run_stops_on_event_and_closes_writers(tmp_path: Path) -> None:
     assert len(list(TapeReader(eth))) == 1
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill(SIGTERM) terminates the process")
 async def test_run_sigterm_handler_stops(tmp_path: Path) -> None:
     gw = FakeGateway()
     rec = make(tmp_path, gateway=gw)

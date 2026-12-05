@@ -7,6 +7,7 @@ import asyncio
 import importlib
 import inspect
 import logging
+import math
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -138,7 +139,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("--stall-timeout", args.stall_timeout),
         ("--rotate-interval", args.rotate_interval),
     ):
-        if value < 0:
+        if not (math.isfinite(value) and value >= 0):
             parser.error(f"{flag} must be >= 0")
     if args.max_bytes is not None and args.max_bytes <= 0:
         parser.error("--max-bytes must be > 0")

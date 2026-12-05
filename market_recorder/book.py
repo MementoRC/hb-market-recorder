@@ -72,8 +72,14 @@ class L1Book:
         """
         if update.is_snapshot:
             # parse first: a malformed snapshot must leave the book exactly as it was
-            bids = self._parse_side(update.bids)
-            asks = self._parse_side(update.asks)
+            try:
+                bids = self._parse_side(update.bids)
+                asks = self._parse_side(update.asks)
+            except Exception:
+                if update.gap_before:  # the pre-gap levels are stale and must not stay live
+                    self._clear()
+                    self._awaiting_snapshot = True
+                raise
             if self._awaiting_snapshot:
                 logger.info(
                     "%s: snapshot received, resuming quotes (%d deltas dropped)",

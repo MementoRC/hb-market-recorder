@@ -87,6 +87,7 @@ def factory_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     sys.modules.pop(name, None)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake gateway sends itself SIGTERM")
 @pytest.mark.parametrize("attr", ["make", "make_async"])
 @pytest.mark.parametrize("gzip_flag", ["--gzip", "--no-gzip"])
 def test_record_happy_path(tmp_path: Path, factory_module: str, attr: str, gzip_flag: str) -> None:

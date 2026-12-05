@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -94,9 +95,15 @@ def test_failures_are_counted_per_pair(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(TapeWriter, "write", selective)
     for i in range(3):
         rec.on_orderbook(PAIR, snap(str(101 + i)))
-        rec.on_orderbook("ETH-USD", snap(str(101 + i)))  # healthy pair must not reset the count
+        eth = replace(snap(str(101 + i)), trading_pair="ETH-USD")
+        rec.on_orderbook("ETH-USD", eth)  # healthy pair must not reset the count
+        if i == 0:
+            assert rec._states[PAIR].failures == 1
+        assert rec._states["ETH-USD"].failures == 0
     assert rec.failure is not None
     assert PAIR in rec.failure
+    rec.close_writers()
+    assert len(rec.written_paths["ETH-USD"]) == 1  # the ETH writes reached the writer
 
 
 async def test_failed_gateway_start_is_stopped(tmp_path: Path) -> None:

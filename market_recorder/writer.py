@@ -60,6 +60,7 @@ class RotatingTapeWriter:
         self._mono_ns = monotonic_ns
         self._opened_mono_ns = 0
         self.closed = False
+        self.close_failures = 0  # file closes that raised; buffered records may have been lost
         self._dir = Path(out_dir) / sanitize(venue) / sanitize(trading_pair)
         self._venue = venue
         self._pair = trading_pair
@@ -145,7 +146,13 @@ class RotatingTapeWriter:
         stack, self._stack = self._stack, None
         self._writer = None
         if stack is not None:
-            stack.close()
+            try:
+                stack.close()
+            except BaseException:
+                # buffered records with committed seq may be lost: never cleared, see Recorder
+                self.close_failures += 1
+                logger.error("closing tape for %s %s failed", self._venue, self._pair)
+                raise
 
     def close(self) -> None:
         """Final close (idempotent): closes the current file; later writes are dropped."""
