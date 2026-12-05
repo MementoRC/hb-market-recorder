@@ -11,11 +11,10 @@ permissions:
   contents: read
 
 concurrency:
-  # One group per ref: main runs (tagging) are serialized, so two promotions can
-  # never tag concurrently; development runs (PR upkeep) likewise. A newer push
-  # replaces a still-pending run on the same ref; the tag step is idempotent and
-  # the newer run tags the version it promotes.
-  group: release-please-${{ github.ref }}
+  # Promotion pushes to main (tagging) get one group per commit, so a pending tag
+  # run is never cancelled or replaced and never queues behind other runs.
+  # Everything else (development pushes, manual dispatches) is grouped per ref.
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('release-please-tag-{0}', github.sha) || format('release-please-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
@@ -23,8 +22,9 @@ jobs:
     runs-on: ubuntu-latest
     # The repo default token is read-only. release-please needs write access to
     # push the release branch/tag (contents), open the release PR (pull-requests)
-    # and create its "autorelease: *" labels (issues). actions: write lets it
-    # dispatch CI on the release branch (see the last step).
+    # and create its "autorelease: *" labels (issues). actions: write lets the
+    # job dispatch workflows (CI on the release branch; release-please itself
+    # after tagging).
     permissions:
       contents: write
       pull-requests: write
@@ -61,21 +61,24 @@ jobs:
       # main-only merge commit is unreachable from there, so it falls back to
       # bootstrap-sha and the next release PR re-includes already-released commits.
       # So the tag goes on the development-side parent (github.sha^2, the
-      # development tip that was merged) instead, after checking that its tree
-      # equals the merge commit's tree (so it ships exactly what reached main).
-      # Fails closed if github.sha is not a 2-parent merge commit (squash/rebase
-      # promotions cannot be tagged safely) or if the trees differ (main carried
-      # extra commits). The tag is created on that parent by gh release create
-      # --target and re-checked afterwards. An existing tag must point at the
-      # development parent or an ancestor of it; anything else fails before
-      # publishing or relabelling. Lookups fail closed: only a 404 / "release
-      # not found" counts as absent. Idempotent: a re-run is a no-op.
+      # development tip that was merged) instead.
+      # Fails closed unless ALL hold:
+      #   - github.sha is a 2-parent merge commit (squash/rebase cannot be tagged);
+      #   - its first parent is the previous main tip (github.event.before), so a
+      #     fast-forward push whose head is itself a dev-side merge is refused;
+      #   - the second parent's tree equals the merge commit's tree (so the tag
+      #     ships exactly what reached main).
+      # An existing tag is accepted only if it points exactly at the second
+      # parent. Lookups fail closed: only a 404 / "release not found" counts as
+      # absent. Idempotent: a re-run is a no-op.
       - name: Tag the promoted release
+        id: tag
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
           raw='Accept: application/vnd.github.raw'
@@ -88,6 +91,11 @@ jobs:
             echo "::error::promoted commit $SHA has $parent_count parent(s); promotions must be merge commits with exactly 2 parents (a squash or rebase promotion cannot be tagged safely)"
             exit 1
           fi
+          first_parent=$(jq -r '.parents[0].sha' <<<"$commit_json")
+          if [ "$first_parent" != "$BEFORE" ]; then
+            echo "::error::first parent $first_parent of promoted commit $SHA is not the previous main tip $BEFORE; this push is not a plain development->main promotion merge (e.g. a fast-forward to a dev-side merge), so it cannot be tagged safely"
+            exit 1
+          fi
           TARGET=$(jq -r '.parents[1].sha' <<<"$commit_json")
           promoted_tree=$(gh api "repos/$GH_REPO/git/commits/$SHA" --jq .tree.sha)
           target_tree=$(gh api "repos/$GH_REPO/git/commits/$TARGET" --jq .tree.sha)
@@ -95,19 +103,30 @@ jobs:
             echo "::error::tree of development parent $TARGET ($target_tree) differs from promoted commit $SHA ($promoted_tree); main carried commits that development lacks, so the parent cannot be tagged as this release"
             exit 1
           fi
+          # The pushed commit must be the merge commit of a merged PR development -> main
+          # from this repository. This rejects a fast-forward to a dev-side merge whose
+          # first parent happens to be the old main tip. Fails closed on API errors.
+          prs=$(gh api "repos/$GH_REPO/commits/$SHA/pulls" --jq '[.[] | select(.merged_at != null and .merge_commit_sha == env.SHA and .base.ref == "main" and .head.ref == "development" and .head.repo.full_name == env.GH_REPO)] | length')
+          if [ "$prs" = "0" ]; then
+            echo "::error::$SHA is not the merge commit of a merged development->main PR from $GH_REPO; it cannot be tagged as a promotion"
+            exit 1
+          fi
 
-          version=$(gh api -H "$raw" "repos/$GH_REPO/contents/.release-please-manifest.json?ref=$SHA" | jq -r '.["."]')
           # SemVer 2.0.0: no leading zeros, non-empty identifiers.
           n='(0|[1-9][0-9]*)'
           id='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-          semver="^$n\.$n\.$n(-$id(\.$id)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
-          if [[ ! "$version" =~ $semver ]]; then
-            echo "::error::unexpected manifest version '$version'"
-            exit 1
-          fi
+          semver="\A$n\.$n\.$n(-$id(\.$id)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z"
+          # Manifest version at commit $1, validated inside jq: a missing or invalid
+          # value makes jq (and so the pipeline) fail, which fails the step.
+          manifest_version() {
+            gh api -H "$raw" "repos/$GH_REPO/contents/.release-please-manifest.json?ref=$1" \
+              | jq -er --arg re "$semver" '.["."] | select(type == "string" and test($re))' \
+              || { echo "::error::missing or invalid manifest version at $1" >&2; return 1; }
+          }
+          version=$(manifest_version "$SHA")
           tag="v${version}"
-          prerelease=()
-          if [[ "${version%%+*}" == *-* ]]; then prerelease=(--prerelease); fi
+          is_pre=false
+          if [[ "${version%%+*}" == *-* ]]; then is_pre=true; fi
 
           # Prints the commit the tag points at, or nothing if the tag does not exist.
           # Any error other than a 404 fails the step.
@@ -121,54 +140,93 @@ jobs:
               return 1
             fi
           }
-          # True if commit $1 is the tag target (development parent) or an ancestor of it.
-          on_promoted_history() {
-            [ "$1" = "$TARGET" ] && return 0
-            [ "$(gh api "repos/$GH_REPO/compare/$1...$TARGET" --jq .status)" = "ahead" ]
-          }
           refuse() {
-            echo "::error::$tag points at $1, which is neither the development parent $TARGET of the promoted commit $SHA nor an ancestor of it; refusing to publish or relabel. Move or delete the tag, then re-run."
+            echo "::error::$tag points at $1, not at the development parent $TARGET of the promoted commit $SHA; refusing to publish or relabel. Move or delete the tag, then re-run."
             exit 1
           }
 
           tag_sha=$(tag_commit)
-          if [ -n "$tag_sha" ] && ! on_promoted_history "$tag_sha"; then
+
+          # A promotion without a version bump releases nothing. An API error fails
+          # closed. Exits before tag_ok is written, so relabel and dispatch are skipped.
+          prev_version=$(manifest_version "$BEFORE")
+          if [ "$prev_version" = "$version" ]; then
+            if [ -n "$tag_sha" ]; then
+              echo "::notice::no version bump since previous main tip; $tag already tagged, nothing to do"
+              exit 0
+            fi
+            echo "::error::the previous bump to $tag was never tagged. Re-run the release-please workflow for the ORIGINAL promotion that bumped it."
+            echo "::error::If a manual tag is needed (release checklist, manual tag check), put it on that promotion's second parent (its development commit), not on $TARGET."
+            exit 1
+          fi
+
+          if [ -n "$tag_sha" ] && [ "$tag_sha" != "$TARGET" ]; then
             refuse "$tag_sha"
           fi
 
-          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>"$err"); then
-            if [ "$draft" = "true" ]; then
-              echo "::error::$tag has a draft release; publish or delete it by hand, then re-run."
+          # Existing releases, drafts included. An API error fails the step (set -e);
+          # only an empty match means "absent".
+          export tag
+          existing=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.tag) | .draft')
+          created=false
+          release_id=""
+          if [ -n "$existing" ]; then
+            if [ "$existing" != "false" ]; then
+              echo "::error::$tag has a draft release (or several releases); publish or delete it by hand, then re-run."
               exit 1
             fi
             echo "$tag release already exists; nothing to publish"
-          elif grep -qi 'release not found' "$err"; then
+          else
             gh api -H "$raw" "repos/$GH_REPO/contents/CHANGELOG.md?ref=$SHA" 2>/dev/null \
               | awk -v v="$version" '
                   /^## / { if (found) exit; if (index($0, "[" v "]") || index($0, "## " v)) { found = 1; next } }
                   found' > "$RUNNER_TEMP/notes.md" || true
             if [ -s "$RUNNER_TEMP/notes.md" ]; then
-              notes=(--notes-file "$RUNNER_TEMP/notes.md")
+              notes=(-F body=@"$RUNNER_TEMP/notes.md")
             else
-              notes=(--generate-notes)
+              notes=(-F generate_release_notes=true)
             fi
             # Creates the tag on $TARGET (development parent) when it does not exist
-            # yet. --target is ignored if the tag appeared in the meantime, so the
-            # tag is re-checked and the release withdrawn if it landed anywhere else.
-            gh release create "$tag" --target "$TARGET" --title "$tag" "${prerelease[@]}" "${notes[@]}"
-            tag_sha=$(tag_commit)
-            if [ -z "$tag_sha" ] || ! on_promoted_history "$tag_sha"; then
-              gh release delete "$tag" --yes || true
-              refuse "${tag_sha:-<missing>}"
+            # yet; target_commitish is ignored if the tag appeared in the meantime,
+            # so the tag is re-checked below. The ID is kept for cleanup.
+            if ! release_id=$(gh api -X POST "repos/$GH_REPO/releases" -f tag_name="$tag" \
+                -f target_commitish="$TARGET" -f name="$tag" -F prerelease="$is_pre" \
+                "${notes[@]}" --jq .id); then
+              pre_flag=""
+              if [ "$is_pre" = "true" ]; then pre_flag=" --prerelease"; fi
+              echo "::error::could not create release $tag. GITHUB_TOKEN cannot create refs on commits that modify workflow files; if $TARGET touches .github/workflows, create the tag with a different token. Manual fallback (see the release checklist, manual tag check): gh release create $tag --repo $GH_REPO --target $TARGET --title $tag --generate-notes$pre_flag"
+              exit 1
             fi
-          else
-            cat "$err" >&2
+            created=true
+          fi
+
+          # Confirm the tag exists on $TARGET. Retry a few times: the API is
+          # eventually consistent right after creation, and a lookup error is
+          # retried too. The tag is never deleted here: a tag on $TARGET is the
+          # intended result, and one elsewhere was not created by this run
+          # (target_commitish is $TARGET). Only the release this run created is
+          # withdrawn, by the ID captured at creation.
+          tag_sha=""
+          for attempt in 1 2 3 4 5; do
+            if out=$(tag_commit); then
+              tag_sha=$out
+              [ "$tag_sha" = "$TARGET" ] && break
+            fi
+            sleep 3
+          done
+          if [ "$tag_sha" != "$TARGET" ]; then
+            if [ "$created" = "true" ] && ! gh api -X DELETE "repos/$GH_REPO/releases/$release_id"; then
+              echo "::error::cleanup failed: unverified release $release_id for $tag still exists. Delete it by hand: gh api -X DELETE repos/$GH_REPO/releases/$release_id"
+              exit 1
+            fi
+            echo "::error::could not confirm $tag on $TARGET (last seen: ${tag_sha:-<missing or API error>}); refusing to publish or relabel. Move or delete the tag, then re-run."
             exit 1
           fi
 
-          # skip-github-release means release-please may never create this label, and
-          # gh pr edit fails on a missing label, leaving the PR 'autorelease: pending'
-          # (which blocks the next release PR). Create it if missing; fail if absent.
+          # Only now that the tag is confirmed: relabel the release PR. skip-github-release
+          # means release-please may never create the label, and gh pr edit fails on a
+          # missing label, leaving the PR 'autorelease: pending' (which blocks the next
+          # release PR). Create it if missing; fail if absent.
           if ! gh label create 'autorelease: tagged' --color EDEDED \
               --description 'release-please: release tagged on main' >/dev/null 2>"$err"; then
             gh api "repos/$GH_REPO/labels/autorelease%3A%20tagged" >/dev/null || {
@@ -186,6 +244,22 @@ jobs:
                 gh pr edit "$pr" --add-label 'autorelease: tagged' --remove-label 'autorelease: pending'
               done
 
+          echo "tag_ok=true" >> "$GITHUB_OUTPUT"
+
+      # A release PR opened before the tag existed is stale (it still lists
+      # already-released commits). Once the tag is verified on the promoted
+      # commit (also on re-runs; dispatching is idempotent), re-run
+      # release-please on development so it refreshes the PR. GITHUB_TOKEN may
+      # dispatch workflow_dispatch runs.
+      - name: Refresh release PR on development
+        if: steps.tag.outputs.tag_ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh workflow run release-please.yml --ref development
+
       # A PR opened or updated with github.token starts no push/pull_request
       # workflows, so the required checks from ci.yml would never report.
       # workflow_dispatch is the documented exception: dispatch CI on the
@@ -200,6 +274,7 @@ jobs:
           # empty when no release PR exists, and fromJSON('') errors.
           RELEASE_BRANCH: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
         run: |
+          set -euo pipefail
           if ! gh workflow run ci.yml --ref "$RELEASE_BRANCH"; then
             echo "::error title=CI dispatch failed::Could not dispatch ci.yml on $RELEASE_BRANCH. Check that ci.yml lists 'workflow_dispatch:' under 'on:'."
             exit 1
