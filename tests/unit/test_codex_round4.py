@@ -65,8 +65,8 @@ async def settle() -> None:
         await asyncio.sleep(0)
 
 
-# A. a stop wins a tie with an independent cancellation of the raced setup await (round 5:
-# setup awaits run in a child task, so whatever the child ends with is absorbed after a stop)
+# A. an independent cancellation that ties with a stop is not a clean stop (round 6: only a
+# cancellation sent by run() for the stop is one; this one reached the lifecycle task first)
 
 
 class IndependentlyCancelledTrades(FakeGateway):
@@ -78,7 +78,7 @@ class IndependentlyCancelledTrades(FakeGateway):
         return await super().subscribe_trades(trading_pair, callback)
 
 
-async def test_independent_cancel_racing_stop_is_clean_stop(tmp_path: Path) -> None:
+async def test_independent_cancel_racing_stop_fails_run(tmp_path: Path) -> None:
     gw = IndependentlyCancelledTrades()
     rec = make(tmp_path, gw)
     task = asyncio.create_task(rec.run())
@@ -86,16 +86,17 @@ async def test_independent_cancel_racing_stop_is_clean_stop(tmp_path: Path) -> N
     assert gw.fut is not None
     rec.request_stop()
     gw.fut.cancel()  # an unrelated cancellation lands in the same loop iteration
-    await asyncio.wait_for(task, 5)
-    assert rec.failure is None
+    with pytest.raises(RecorderFailure, match="cancelled other than by a stop"):
+        await asyncio.wait_for(task, 5)
     assert gw.events == ["sub:book:BTC-USD", "unsub:book:BTC-USD"]
 
 
-# B. a stop requested by a subscribe call prevents entering the returned context
+# B. a stop requested by a subscribe call stops further subscriptions; the context it returned
+# is still entered and exited (round 6: entering is the only way to release an eager one)
 
 
 @pytest.mark.parametrize("kind", ["book", "trades"])
-async def test_stop_inside_subscribe_skips_enter(tmp_path: Path, kind: str) -> None:
+async def test_stop_inside_subscribe_skips_later_subscriptions(tmp_path: Path, kind: str) -> None:
     class StopInsideSubscribe(FakeGateway):
         async def subscribe_orderbook(self, trading_pair: str, callback: Any) -> Any:
             cm = await super().subscribe_orderbook(trading_pair, callback)
@@ -112,8 +113,14 @@ async def test_stop_inside_subscribe_skips_enter(tmp_path: Path, kind: str) -> N
     gw = StopInsideSubscribe()
     rec = make(tmp_path, gw)
     await asyncio.wait_for(rec.run(), 5)
-    expected = [] if kind == "book" else ["sub:book:BTC-USD", "unsub:book:BTC-USD"]
-    assert gw.events == expected
+    book = ["sub:book:BTC-USD", "unsub:book:BTC-USD"]
+    trades = [
+        "sub:book:BTC-USD",
+        "sub:trades:BTC-USD",
+        "unsub:trades:BTC-USD",
+        "unsub:book:BTC-USD",
+    ]
+    assert gw.events == (book if kind == "book" else trades)
 
 
 # C. junctions are rejected like symlinks (Windows only)
@@ -229,8 +236,13 @@ async def test_caller_cancel_absorbed_by_setup_propagates(tmp_path: Path) -> Non
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 2)
     assert task.cancelled()
-    # round 5: the absorbing subscribe ran in a child task; its late result is never entered
-    assert gw.events == ["sub:book:BTC-USD", "unsub:book:BTC-USD"]
+    # round 6: the late result is entered and released by the lifecycle task, nothing after it
+    assert gw.events == [
+        "sub:book:BTC-USD",
+        "sub:trades:BTC-USD",
+        "unsub:trades:BTC-USD",
+        "unsub:book:BTC-USD",
+    ]
 
 
 # H. a failing gateway stop after a stop-cancelled start fails the run

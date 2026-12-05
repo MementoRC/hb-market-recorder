@@ -107,7 +107,13 @@ async def test_gateway_uncancel_cannot_swallow_caller_cancellation(tmp_path: Pat
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 2)
     assert task.cancelled()
-    assert gw.events == ["sub:book:BTC-USD", "unsub:book:BTC-USD"]
+    # round 6: the subscription it returned is entered and released, nothing after it
+    assert gw.events == [
+        "sub:book:BTC-USD",
+        "sub:trades:BTC-USD",
+        "unsub:trades:BTC-USD",
+        "unsub:book:BTC-USD",
+    ]
 
 
 # recorder.py:611. a stop during failed-start cleanup neither interrupts it nor hides the error
