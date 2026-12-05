@@ -7,6 +7,7 @@ import asyncio
 import importlib
 import inspect
 import logging
+import math
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -18,6 +19,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from market_recorder.gateway import MarketDataGatewayLike
+
+
+MAX_INTERVAL_S = 86_400  # upper bound for --stall-timeout / --rotate-interval (1 day)
 
 
 class FactoryError(Exception):
@@ -138,8 +142,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("--stall-timeout", args.stall_timeout),
         ("--rotate-interval", args.rotate_interval),
     ):
-        if value < 0:
-            parser.error(f"{flag} must be >= 0")
+        if not (math.isfinite(value) and 0 <= value <= MAX_INTERVAL_S):
+            parser.error(f"{flag} must be >= 0 and <= {MAX_INTERVAL_S:g} seconds (1 day)")
     if args.max_bytes is not None and args.max_bytes <= 0:
         parser.error("--max-bytes must be > 0")
     try:
