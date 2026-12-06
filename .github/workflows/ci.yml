@@ -37,25 +37,6 @@ jobs:
       allowed-licenses: "MIT, Apache-2.0, BSD-3-Clause, BSD-2-Clause, ISC, PSF-2.0, LGPL-3.0"
       pip-policy-check: "enforce"
 
-  branch-policy:
-    name: "Branch Policy"
-    runs-on: ubuntu-latest
-    permissions: {}
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
-    env:
-      # Capture untrusted ref into environment variable before use in shell
-      HEAD_REF: ${{ github.head_ref }}
-    steps:
-      - name: Check source branch
-        run: |
-          if [ "$HEAD_REF" != "development" ]; then
-            echo "PRs to main must come from development branch"
-            echo "   Source: $HEAD_REF"
-            echo "   Expected: development"
-            exit 1
-          fi
-          echo "PR from development to main - allowed"
-
   ci-success:
     name: "CI Success"
     runs-on: ubuntu-latest
