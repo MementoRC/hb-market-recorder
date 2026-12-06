@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import enum
 import logging
 import signal
 import time
 from collections import deque
 from contextlib import AsyncExitStack
 from functools import partial
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from data_type_primitives import TradeType
 from data_type_primitives.tape import QuoteRecord, TradeRecord, seconds_to_ns
@@ -19,12 +19,14 @@ from market_recorder.book import L1Book
 from market_recorder.writer import RotatingTapeWriter, sanitize
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from decimal import Decimal
     from pathlib import Path
+    from types import FrameType
 
     from data_type_primitives.tape import TapeRecord
 
+    from market_recorder.book import TopOfBook
     from market_recorder.gateway import (
         MarketDataGatewayLike,
         OrderBookUpdateLike,
@@ -36,6 +38,167 @@ logger = logging.getLogger(__name__)
 _SIDES = {"BUY": TradeType.BUY, "SELL": TradeType.SELL}
 _TRADE_DEDUPE_WINDOW = 4096
 _PENDING_TRADES_MAX = 256
+_PENDING_QUOTES_MAX = 256
+
+
+_MAX_WAITER_DEPTH = 64  # bound on the chain of awaited Tasks followed by ``_inspect_waiters``
+_CANCELLING_RECHECK_S = 0.05  # how often a stop held back by a cancelling child is retried
+_MISSING = object()
+# plain Futures, which end a waiter chain (CPython has a C and a pure-Python implementation)
+_FUTURE_TYPES: tuple[type[asyncio.Future[Any]], ...] = (
+    asyncio.Future,
+    getattr(asyncio.futures, "_PyFuture", asyncio.Future),
+)
+
+
+async def _wait_absorbing(task: asyncio.Future[Any]) -> asyncio.CancelledError | None:
+    """Wait until ``task`` is done; return the caller's CancelledError if it was cancelled.
+
+    A cancellation of the caller is not forwarded to ``task`` (which could absorb it or be
+    interrupted mid-cleanup): the first one is kept (with its reason) and the wait goes on.
+    """
+    caller_cancel: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as exc:
+            caller_cancel = caller_cancel or exc
+    return caller_cancel
+
+
+async def _cancel_and_wait(task: asyncio.Future[Any]) -> None:
+    """Cancel ``task`` and wait until it is done, then raise a caller cancellation, if any."""
+    task.cancel()
+    caller_cancel = await _wait_absorbing(task)
+    if caller_cancel is not None:
+        raise caller_cancel
+
+
+class _Waiters(enum.Enum):
+    """How a ``cancel()`` of a Task would land, as seen by ``_inspect_waiters``."""
+
+    CLEAR = "clear"  # at a pending plain Future (or no await): nothing would be lost
+    QUEUED = "queued"  # a Future in the chain already completed: its wakeup is queued
+    UNKNOWN = "unknown"  # the chain could not be followed to its end
+
+
+def _inspect_waiters(task: asyncio.Task[Any]) -> _Waiters | asyncio.Future[Any]:
+    """Follow the chain of Futures ``task`` awaits (``_fut_waiter``) to see how a cancel lands.
+
+    Cancelling a Task forwards the cancel to the Future it awaits, and on through awaited Tasks.
+
+    - ``QUEUED``: a Future in the chain has already completed. Its wakeup is queued, and a
+      cancel now would make asyncio throw CancelledError at that await instead of delivering
+      the Future's result or error (the Task's ``_must_cancel``).
+    - A Task of the chain that is already cancelling (cancelled independently, maybe still
+      cleaning up) is returned: a second cancel would interrupt its cleanup and hide the
+      independent cancel, so its outcome must reach ``task`` first.
+    - ``UNKNOWN``: a Task without ``_fut_waiter``, an awaited object that is neither a Task
+      nor a plain Future, or a chain longer than ``_MAX_WAITER_DEPTH``.
+    - ``CLEAR``: the chain ends at a pending plain Future, or ``task`` awaits nothing.
+
+    Both CPython Task implementations (C and pure Python) expose ``_fut_waiter``.
+    """
+    waiter: Any = getattr(task, "_fut_waiter", _MISSING)
+    for _ in range(_MAX_WAITER_DEPTH):
+        if waiter is None:
+            return _Waiters.CLEAR
+        if waiter is _MISSING or not isinstance(waiter, _FUTURE_TYPES):
+            return _Waiters.UNKNOWN
+        if waiter.done():
+            return _Waiters.QUEUED
+        nested = getattr(waiter, "_fut_waiter", _MISSING)
+        if nested is _MISSING:
+            return _Waiters.CLEAR  # a plain Future
+        cancelling = getattr(waiter, "cancelling", None)
+        if not callable(cancelling):
+            return _Waiters.UNKNOWN
+        if cancelling() > 0:
+            return waiter
+        waiter = nested
+    return _Waiters.UNKNOWN
+
+
+def _log_failure(task: asyncio.Future[Any]) -> None:
+    """Retrieve the outcome of a finished ``task``, logging an error it ended with."""
+    if task.done() and not task.cancelled() and task.exception() is not None:
+        logger.error("recorder lifecycle failed as run() was cancelled", exc_info=task.exception())
+
+
+class _StopRequested(BaseException):  # noqa: N818 - a control-flow signal, like CancelledError
+    """Raised inside the lifecycle task when a stop ends acquisition; never leaves it.
+
+    A BaseException so ``except Exception`` blocks cannot swallow it.
+    """
+
+
+def install_stop_signals(
+    loop: asyncio.AbstractEventLoop, on_signal: Callable[[], None]
+) -> Callable[[], None]:
+    """Make SIGTERM/SIGINT call ``on_signal`` on ``loop``; return a callable that undoes it.
+
+    Loops without ``add_signal_handler`` (e.g. Windows Proactor) get a main-thread
+    ``signal.signal`` handler that hands the call to the loop thread-safely. Undoing re-installs
+    a callback that was registered with ``loop.add_signal_handler`` before (read from the loop's
+    private ``_signal_handlers``, when it has one) and otherwise restores the previous disposition
+    of each signal (``SIG_IGN``, a Python handler or ``SIG_DFL``).
+    """
+    on_loop: list[signal.Signals] = []
+    previous: dict[signal.Signals, Any] = {}
+    prior_callbacks: dict[signal.Signals, tuple[Callable[..., object], tuple[Any, ...]]] = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        saved = signal.getsignal(sig)
+        prior = _loop_signal_callback(loop, sig)
+        try:
+            loop.add_signal_handler(sig, on_signal)
+        except (NotImplementedError, RuntimeError):
+            _install_fallback_signal(loop, sig, on_signal, previous)
+        else:
+            on_loop.append(sig)
+            if prior is not None:
+                prior_callbacks[sig] = prior
+            else:
+                previous[sig] = saved
+
+    def restore() -> None:
+        for sig in on_loop:
+            loop.remove_signal_handler(sig)  # resets the disposition to the default
+        for sig, (callback, args) in prior_callbacks.items():
+            loop.add_signal_handler(sig, callback, *args)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
+
+    return restore
+
+
+def _loop_signal_callback(
+    loop: asyncio.AbstractEventLoop, sig: signal.Signals
+) -> tuple[Callable[..., object], tuple[Any, ...]] | None:
+    """The callback and args ``loop.add_signal_handler`` registered for ``sig``, if any.
+
+    Reads the private ``_signal_handlers`` of asyncio's Unix loops; None when it is missing.
+    """
+    handlers = getattr(loop, "_signal_handlers", None)
+    handle = handlers.get(sig) if isinstance(handlers, dict) else None
+    callback = getattr(handle, "_callback", None)
+    if not callable(callback):
+        return None
+    return callback, tuple(getattr(handle, "_args", None) or ())
+
+
+def _install_fallback_signal(
+    loop: asyncio.AbstractEventLoop,
+    sig: signal.Signals,
+    on_signal: Callable[[], None],
+    previous: dict[signal.Signals, Any],
+) -> None:
+    def handler(signum: int, frame: FrameType | None) -> None:
+        loop.call_soon_threadsafe(on_signal)
+
+    try:
+        previous[sig] = signal.signal(sig, handler)
+    except (ValueError, OSError):  # not the main thread, or not settable on this platform
+        logger.warning("cannot install handler for %s", sig.name)
 
 
 class _PendingTrade(NamedTuple):
@@ -51,6 +214,16 @@ class _PendingTrade(NamedTuple):
     price: Decimal
     size: Decimal
     side: TradeType
+
+
+class _PendingQuote(NamedTuple):
+    """A top-of-book quote whose write failed, snapshotted so it can be retried in order."""
+
+    top: TopOfBook
+    recv_ts_ns: int
+    exch_ts_ns: int | None
+    venue_seq: int | None
+    generation: int  # the book generation (bumped on every reset) the quote was observed in
 
 
 def _reject_colliding_pairs(pairs: list[str]) -> None:
@@ -85,6 +258,11 @@ class _PairState:
         # trades whose write failed, retried in order before the next trade write; the oldest is
         # dropped (and logged) once ``_PENDING_TRADES_MAX`` are waiting
         self.pending: deque[_PendingTrade] = deque(maxlen=_PENDING_TRADES_MAX)
+        # quotes not yet written, oldest first; one leaves only once written. Retried from the
+        # head on every update; a quote refused by a full queue is counted in ``quotes_lost``
+        # (fails the run), as is any quote still queued at shutdown.
+        self.pending_quotes: deque[_PendingQuote] = deque()
+        self.quotes_lost = 0
         self._seen_order: deque[str] = deque()
         # dtp's reader requires seq == previous + 1 per (venue, pair, kind) stream
         self._seq = {"quote": 0, "trade": 0}
@@ -113,15 +291,20 @@ class Recorder:
     ``max_write_failures`` consecutive write errors, or ``stall_timeout_s`` seconds without any
     update or trade (0 disables), stop the recorder; ``run()`` then raises ``RecorderFailure``
     after cleanup.
+
+    Pass either ``gateway`` or ``gateway_factory`` (with ``gateway=None``). A factory is awaited
+    inside ``run()``'s lifecycle task, the same task that starts, records and stops the gateway
+    it returns, so task-scoped state it opens unwinds where it was created.
     """
 
     def __init__(
         self,
-        gateway: MarketDataGatewayLike,
+        gateway: MarketDataGatewayLike | None,
         venue: str,
         pairs: list[str],
         out_dir: Path,
         *,
+        gateway_factory: Callable[[], Awaitable[MarketDataGatewayLike]] | None = None,
         gzip_enabled: bool = True,
         max_bytes: int | None = None,
         rotate_interval_s: float = 3600,
@@ -131,7 +314,11 @@ class Recorder:
         clock_ns: Callable[[], int] = time.time_ns,
         monotonic_ns: Callable[[], int] = time.monotonic_ns,
     ) -> None:
+        if (gateway is None) == (gateway_factory is None):
+            msg = "pass exactly one of gateway and gateway_factory"
+            raise ValueError(msg)
         self._gateway = gateway
+        self._gateway_factory = gateway_factory
         self._venue = venue
         self._pairs = list(dict.fromkeys(pairs))
         _reject_colliding_pairs(self._pairs)
@@ -163,6 +350,13 @@ class Recorder:
             for pair in self._pairs
         }
         self.stop_event = asyncio.Event()
+        # lifecycle supervision state (see ``_supervise`` and ``_acquire``)
+        self._watchdog: asyncio.Task[None] | None = None
+        self._stop_cancels = 0  # stop cancels run() sent to the lifecycle, not yet consumed
+        self._stop_unverified = False  # a stop cancel was sent without inspecting the waiter
+        self._stop_interrupted = False  # the lifecycle consumed a stop cancel (it interrupted)
+        self._aborting = False  # run() itself is being cancelled and cancelled the lifecycle
+        self._tearing_down = False  # the lifecycle task is releasing what it acquired
 
     @property
     def written_paths(self) -> dict[str, list[Path]]:
@@ -219,22 +413,69 @@ class Recorder:
         state = self._states[pair]
         top = state.book.candidate(update)
         if top is None:
+            self._drain_quotes(pair, state)  # writes may have recovered since the last attempt
             return True
-        record = QuoteRecord(
+        queue = state.pending_quotes
+        generation = state.book.generation
+        # a repeat of the newest unwritten quote keeps that quote (and its metadata) queued, but
+        # only within one book generation: after a snapshot, gap or empty side an equal top is a
+        # new observation
+        tail = queue[-1] if queue else None
+        if tail is None or tail.top != top or tail.generation != generation:
+            new = _PendingQuote(
+                top,
+                update.recv_ts_ns if update.recv_ts_ns is not None else local_ns,
+                update.exch_ts_ns,
+                update.venue_seq,
+                generation,
+            )
+            self._quote_record(pair, new, seq=1)  # reject an invalid quote before queueing it
+            if len(queue) >= _PENDING_QUOTES_MAX:
+                self._drain_quotes(pair, state)  # writes may have recovered: make room first
+            if len(queue) >= _PENDING_QUOTES_MAX:
+                state.quotes_lost += 1
+                self._fail(f"pending quote queue full for {pair} ({len(queue)} unwritten)")
+                return True
+            queue.append(new)
+        self._drain_quotes(pair, state)
+        return True
+
+    def _drain_quotes(self, pair: str, state: _PairState) -> None:
+        """Write queued quotes in order; stop at the first failure (kept for the next attempt)."""
+        while state.pending_quotes:
+            if not self._write_quote(pair, state, state.pending_quotes[0]):
+                return
+            state.pending_quotes.popleft()
+
+    def _quote_record(self, pair: str, quote: _PendingQuote, seq: int) -> QuoteRecord:
+        return QuoteRecord(
             venue=self._venue,
             trading_pair=pair,
-            recv_ts_ns=update.recv_ts_ns if update.recv_ts_ns is not None else local_ns,
-            exch_ts_ns=update.exch_ts_ns,
-            seq=state.next_seq("quote"),
-            venue_seq=update.venue_seq,
-            bid_price=top.bid_price,
-            bid_size=top.bid_size,
-            ask_price=top.ask_price,
-            ask_size=top.ask_size,
+            recv_ts_ns=quote.recv_ts_ns,
+            exch_ts_ns=quote.exch_ts_ns,
+            seq=seq,
+            venue_seq=quote.venue_seq,
+            bid_price=quote.top.bid_price,
+            bid_size=quote.top.bid_size,
+            ask_price=quote.top.ask_price,
+            ask_size=quote.top.ask_size,
         )
-        if self._write(state, record):
-            state.book.mark_emitted(top)
-            state.commit("quote", record.seq)
+
+    def _write_quote(self, pair: str, state: _PairState, quote: _PendingQuote) -> bool:
+        """Write one quote; on failure forget the last emitted top so the book re-emits.
+
+        Only a quote of the book's current generation touches its dedup state: an older queued
+        quote says nothing about the book as it is now.
+        """
+        current = quote.generation == state.book.generation
+        record = self._quote_record(pair, quote, state.next_seq("quote"))
+        if not self._write(state, record):
+            if current:
+                state.book.forget_emitted()
+            return False
+        if current:
+            state.book.mark_emitted(quote.top)
+        state.commit("quote", record.seq)
         return True
 
     def on_trade(self, pair: str, event: TradeEventLike) -> None:
@@ -330,17 +571,6 @@ class Recorder:
             return True
         return False
 
-    def _install_signals(self, loop: asyncio.AbstractEventLoop) -> list[signal.Signals]:
-        installed: list[signal.Signals] = []
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            try:
-                loop.add_signal_handler(sig, self.request_stop)
-            except (NotImplementedError, RuntimeError):  # pragma: no cover - non-unix loops
-                logger.warning("cannot install handler for %s", sig.name)
-            else:
-                installed.append(sig)
-        return installed
-
     async def _watch_stall(self) -> None:
         while True:
             await asyncio.sleep(self._stall_check_s)
@@ -349,60 +579,324 @@ class Recorder:
                 self._fail(f"no market data for {idle / 1_000_000_000:.0f}s (stall)")
                 return
 
-    async def run(self) -> None:
-        """Subscribe and record until stopped (SIGTERM/SIGINT, ``request_stop`` or failure).
+    async def _lifecycle(self) -> None:
+        """Obtain and start the gateway, subscribe, record, then release it all, in THIS task.
+
+        Every acquisition (the factory's gateway, its start, each subscription entered into the
+        exit stack) goes through ``_acquire`` and is released by this task's own ``finally``
+        blocks, so task-affine scopes and ContextVar tokens unwind where they were opened and
+        nothing acquired is ever discarded. ``run()`` cancels this task at most once, for a stop
+        or for its own cancellation, and never once it is tearing down: a CancelledError out of
+        a teardown await is therefore a failed cleanup, never a stop.
+        """
+        if self.stop_event.is_set():
+            return
+        if self._gateway_factory is not None:
+            self._gateway = None  # adopted from the factory by ``_open_gateway``
+        try:
+            await self._subscribed_session()
+        finally:
+            self._tearing_down = True
+            await self._stop_gateway()
+
+    async def _subscribed_session(self) -> None:
+        """Acquire and record inside an exit stack; a stop ends it cleanly after releasing."""
+        body_cancelled = False
+        try:
+            async with AsyncExitStack() as stack:
+                try:
+                    await self._acquire_and_record(stack)
+                except _StopRequested:
+                    pass  # a stop: release what was acquired, then end cleanly
+                except asyncio.CancelledError:
+                    body_cancelled = True
+                    raise
+                finally:
+                    self._tearing_down = True
+                    # before unwinding: a slow unsubscribe/gateway stop must not read as a stall
+                    await self._cancel(self._watchdog)
+        except asyncio.CancelledError:
+            if body_cancelled:
+                raise
+            logger.error("releasing the subscriptions was cancelled")
+            self._fail("subscription release cancelled")
+
+    async def _open_gateway(self) -> MarketDataGatewayLike:
+        """The injected gateway, or the factory's, adopted (so it gets stopped) before any stop."""
+        if self._gateway_factory is None:
+            return cast("MarketDataGatewayLike", self._gateway)  # set by __init__
+        return await self._acquire(self._gateway_factory, self._adopt)
+
+    async def _adopt(self, gateway: MarketDataGatewayLike) -> None:
+        self._gateway = gateway
+
+    async def _acquire_and_record(self, stack: AsyncExitStack) -> None:
+        gateway = await self._open_gateway()
+        start = getattr(gateway, "start", None)
+        if callable(start):
+            await self._acquire(start)
+        for pair in self._pairs:
+            for subscribe, callback in (
+                (gateway.subscribe_orderbook, self.on_orderbook),
+                (gateway.subscribe_trades, self.on_trade),
+            ):
+                # entered at once, even with a stop pending: an eager one is released by ``stack``
+                await self._acquire(
+                    partial(subscribe, pair, partial(callback, pair)), stack.enter_async_context
+                )
+        logger.info("recording %s %s", self._venue, ",".join(self._pairs))
+        self._last_event_ns = self._mono_ns()
+        if self._stall_ns > 0:
+            self._watchdog = asyncio.create_task(self._watch_stall())
+        await self._acquire(self.stop_event.wait)
+
+    async def _acquire[T](
+        self,
+        step: Callable[[], Awaitable[T]],
+        register: Callable[[T], Awaitable[object]] | None = None,
+    ) -> T:
+        """Await one acquisition ``step`` in the lifecycle task and classify how it ended.
+
+        Modelled on ``asyncio.timeout``: ``task.cancelling()`` is sampled before the await and
+        the cancel requests that arrived during it are compared with the stop cancels run() sent
+        and the lifecycle has not consumed yet (``_stop_cancels``).
+
+        - Returned: a stop cancel the step absorbed is consumed at once (``uncancel()``), so the
+          registration that follows is classified on its own: a CancelledError out of it is a
+          stop only if a stop cancel arrives during it. The result is passed to ``register``
+          (e.g. entered into the exit stack) BEFORE a pending stop is honoured, so it is always
+          released. Then a stop raises ``_StopRequested``.
+        - Raised an error: it propagates even with a stop pending; our cancel is consumed.
+        - Raised CancelledError: it is our stop if at least one and at most ``_stop_cancels``
+          cancels arrived (consumed, ``_StopRequested``). During run()'s own cancellation, or for
+          any other cancel (an inner Future cancelled independently: none arrived; an extra
+          cancel of this task: too many), it propagates and run() reports a failure.
+        """
+        task = cast("asyncio.Task[None]", asyncio.current_task())
+        baseline = task.cancelling()
+        try:
+            result = await step()
+            if task.cancelling() > baseline:  # the step absorbed a cancel: account for it now
+                # ours: consumed, so the count is back at ``baseline`` and the stop (its event is
+                # set) is honoured after registering; not ours: left counted, so it still fails
+                self._consume_stop_cancel(task, baseline)
+            if register is not None:
+                await register(result)
+        except asyncio.CancelledError:
+            if self._consume_stop_cancel(task, baseline):
+                raise _StopRequested from None
+            raise
+        except Exception:
+            self._consume_stop_cancel(task, baseline)
+            raise
+        self._honour_stop(task, baseline)
+        return result
+
+    def _consume_stop_cancel(self, task: asyncio.Task[None], baseline: int) -> bool:
+        """Uncancel ``task`` if exactly our stop cancels arrived since ``baseline``; True if so."""
+        arrived = task.cancelling() - baseline
+        if self._aborting or not 0 < arrived <= self._stop_cancels:
+            return False
+        for _ in range(arrived):
+            task.uncancel()
+        self._stop_cancels -= arrived
+        self._stop_interrupted = True
+        return True
+
+    def _honour_stop(self, task: asyncio.Task[None], baseline: int) -> None:
+        """After a step returned (its result registered): raise if the lifecycle must end."""
+        if self._aborting:
+            raise asyncio.CancelledError
+        if task.cancelling() > baseline:  # a cancel the step or registration absorbed
+            if not self._consume_stop_cancel(task, baseline):
+                raise asyncio.CancelledError  # not ours: surfaces as a failure
+            raise _StopRequested
+        if self.stop_event.is_set():
+            raise _StopRequested
+
+    async def _stop_gateway(self) -> None:
+        """Stop the gateway (also after a failed or interrupted start); a failure fails the run.
+
+        run() never cancels teardown, so a CancelledError out of ``stop()`` is a failed cleanup.
+        """
+        stop = getattr(self._gateway, "stop", None)
+        if not callable(stop):
+            return
+        try:
+            await stop()
+        except asyncio.CancelledError:
+            logger.error("gateway stop was cancelled")
+            self._fail("gateway stop cancelled")
+        except Exception:
+            logger.exception("gateway stop failed")
+            self._fail("gateway stop failed")
+
+    async def _supervise(self) -> None:
+        """Run ``_lifecycle`` in its own task until it ends, then classify how it ended.
+
+        A stop becomes ONE cancel of the lifecycle task (counted in ``_stop_cancels``), a caller
+        cancellation of run() before that one cancel too (``_aborting``). Neither is sent while
+        the lifecycle is tearing down, nor while it is suspended on an already-completed Future
+        (``_inspect_waiters``): asyncio would throw CancelledError there instead of delivering
+        the Future's result or error, so run() yields until the lifecycle has received it. Nor
+        while a Task it awaits is already cancelling: run() waits for that Task's outcome to
+        reach the lifecycle (an independent cancel, so a failure) and only then sends the cancel,
+        if still needed. Once a cancel was sent or teardown began, run() only waits; a caller
+        cancellation arriving then is re-raised (the same CancelledError, so its reason is kept)
+        after the lifecycle ended. The lifecycle's outcome is always retrieved.
+
+        Residual ambiguity: a Future still PENDING when the stop cancel is sent although its
+        producer already finished, because the completion itself is queued
+        (``call_soon_threadsafe`` from an executor thread, ``asyncio.wrap_future``) or passes
+        through a forwarding wrapper (``asyncio.shield``, a custom awaitable) that this check
+        cannot see into. The gateway's await raises our CancelledError, the step is classified
+        as the stop (a clean stop), and the producer's value or error is dropped inside the
+        gateway, which must release it on cancellation as for any asyncio cancellation. A chain
+        that cannot be inspected to its end (a Task without ``_fut_waiter``, an opaque awaited
+        object, more than ``_MAX_WAITER_DEPTH`` nested Tasks): a stop that then interrupts
+        startup is reported as a failure (fail safe).
+        """
+        self._stop_cancels = 0
+        self._stop_unverified = self._stop_interrupted = False
+        self._aborting = self._tearing_down = False
+        lifecycle = asyncio.create_task(self._lifecycle())
+        stopper = asyncio.create_task(self.stop_event.wait())
+        caller_cancel: asyncio.CancelledError | None = None
+        try:
+            caller_cancel = await self._join(lifecycle, stopper)
+        finally:
+            stopper.cancel()
+            try:
+                late_cancel = await _wait_absorbing(stopper)
+                caller_cancel = caller_cancel or late_cancel
+            finally:
+                self._classify(lifecycle, caller_cancel=caller_cancel)
+
+    async def _join(
+        self, lifecycle: asyncio.Task[None], stopper: asyncio.Task[bool]
+    ) -> asyncio.CancelledError | None:
+        """Wait for the lifecycle, cancelling it once for a stop or an abort.
+
+        Returns the caller's first CancelledError, if run() was cancelled.
+        """
+        caller_cancel: asyncio.CancelledError | None = None
+        try:
+            await asyncio.wait((lifecycle, stopper), return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError as exc:
+            caller_cancel = exc
+        to_send = True  # the stop (or abort) cancel is still to be sent
+        while not lifecycle.done():
+            hold: Awaitable[object] | None = None  # what to await before trying again
+            if to_send and not self._tearing_down:
+                hold = self._try_cancel(lifecycle, abort=caller_cancel is not None)
+            to_send = hold is not None
+            try:
+                await (hold if hold is not None else asyncio.wait((lifecycle,)))
+            except asyncio.CancelledError as exc:
+                caller_cancel = caller_cancel or exc
+        return caller_cancel
+
+    def _try_cancel(
+        self, lifecycle: asyncio.Task[None], *, abort: bool
+    ) -> Awaitable[object] | None:
+        """Cancel the lifecycle for an abort or a stop, unless that must wait; None if sent.
+
+        Otherwise return what to await before trying again: one loop iteration when a wakeup is
+        queued (the lifecycle runs first), or an already-cancelling Task's outcome.
+        """
+        found = _inspect_waiters(lifecycle)
+        if found is _Waiters.QUEUED:
+            return asyncio.sleep(0)
+        if not isinstance(found, _Waiters):  # a cancelling Task: let its outcome arrive first
+            # rechecked periodically too, in case it uncancels and keeps running
+            return asyncio.wait(
+                (lifecycle, found),
+                timeout=_CANCELLING_RECHECK_S,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        if abort:
+            self._aborting = True
+        else:
+            self._stop_cancels += 1
+            self._stop_unverified = found is _Waiters.UNKNOWN
+        lifecycle.cancel()
+        return None
+
+    def _classify(
+        self, lifecycle: asyncio.Task[None], *, caller_cancel: asyncio.CancelledError | None
+    ) -> None:
+        """Turn the ended lifecycle into run()'s outcome, always retrieving it.
+
+        A clean return (a stop included) is success, an error is re-raised, and a CancelledError
+        is run()'s own cancellation if the caller cancelled run() (re-raised as caught, with its
+        reason), otherwise a failure.
+        """
+        if not lifecycle.done():  # no cov - supervision interrupted by a non-cancel BaseException
+            return
+        if caller_cancel is not None:
+            _log_failure(lifecycle)
+            raise caller_cancel
+        if lifecycle.cancelled():
+            self._fail("the recorder lifecycle was cancelled other than by a stop request")
+            return
+        lifecycle.result()
+        if self._stop_interrupted and self._stop_unverified:
+            self._fail("a stop interrupted startup but its outcome could not be verified")
+
+    async def run(self, *, install_signals: bool = False) -> None:
+        """Subscribe and record until stopped (``request_stop``, failure or, opt-in, a signal).
+
+        ``install_signals`` makes SIGTERM/SIGINT request a stop for the duration of the run; it
+        is for an application that owns the process (the CLI installs ``install_stop_signals``
+        itself so the gateway factory phase is covered too). Library callers leave it off and
+        call ``request_stop()``.
 
         Raises:
             RecorderFailure: after cleanup, if the recorder stopped on write failures or a stall.
         """
         loop = asyncio.get_running_loop()
-        signals = self._install_signals(loop)
-        watchdog: asyncio.Task[None] | None = None
+        restore_signals = install_stop_signals(loop, self.request_stop) if install_signals else None
         try:
-            async with AsyncExitStack() as stack:
-                await self._start_gateway(stack)
-                for pair in self._pairs:
-                    book_cm = await self._gateway.subscribe_orderbook(
-                        pair, partial(self.on_orderbook, pair)
-                    )
-                    await stack.enter_async_context(book_cm)
-                    trade_cm = await self._gateway.subscribe_trades(
-                        pair, partial(self.on_trade, pair)
-                    )
-                    await stack.enter_async_context(trade_cm)
-                logger.info("recording %s %s", self._venue, ",".join(self._pairs))
-                self._last_event_ns = self._mono_ns()
-                if self._stall_ns > 0:
-                    watchdog = asyncio.create_task(self._watch_stall())
-                await self.stop_event.wait()
-                # before teardown: a slow unsubscribe/gateway stop must not read as a stall
-                await self._cancel(watchdog)
+            await self._supervise()
         finally:
-            await self._cancel(watchdog)
-            for sig in signals:
-                loop.remove_signal_handler(sig)
-            self.close_writers()
+            try:
+                if restore_signals is not None:
+                    restore_signals()
+            finally:
+                self.close_writers()
         if self.failure is not None:
             raise RecorderFailure(self.failure)
 
     @staticmethod
-    async def _cancel(task: asyncio.Task[None] | None) -> None:
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+    async def _cancel(task: asyncio.Task[Any] | None) -> None:
+        """Cancel ``task`` and wait for its cleanup, consuming only the task's own CancelledError.
+
+        A cancellation of the caller is not forwarded to ``task`` (which could absorb it): the
+        wait goes on until ``task`` is done, then the caller's CancelledError is raised.
+        """
+        if task is None:
+            return
+        await _cancel_and_wait(task)
+        if not task.cancelled():
+            task.result()
 
     def close_writers(self) -> None:
         """Final-close every writer. Each is closed even if another fails.
 
-        Trades still pending after the final drain, and any failed file close (even a rotation
-        close that a later write outlived), mark the run failed, as do trades evicted from a full
-        pending buffer. Close errors are logged, not raised: they surface as ``RecorderFailure``
-        from ``run()`` through ``failure``.
+        Quotes and trades still pending after the final drain, and any failed file close (even a
+        rotation close that a later write outlived), mark the run failed, as do trades evicted
+        from a full pending buffer and quotes refused by a full quote queue. Close errors are
+        logged, not raised: they surface as ``RecorderFailure`` from ``run()`` through ``failure``.
         """
         for pair, state in self._states.items():
             if state.evicted:
                 self._fail(f"{state.evicted} trades evicted for {pair} (pending buffer overflow)")
+            if state.quotes_lost:
+                self._fail(f"{state.quotes_lost} quotes not written for {pair} (queue overflow)")
+            self._drain_quotes(pair, state)  # last chance for quotes that failed earlier
+            if state.pending_quotes:
+                n = len(state.pending_quotes)
+                self._fail(f"{n} quotes not written for {pair} at shutdown")
             if state.pending:
                 self._drain_pending(pair, state)  # last chance for trades that failed earlier
             if state.pending:
@@ -417,20 +911,3 @@ class Recorder:
                 self._fail(f"tape close failed for {pair}")
             if state.writer.close_failures:
                 self._fail(f"{state.writer.close_failures} tape close failures for {pair}")
-
-    async def _start_gateway(self, stack: AsyncExitStack) -> None:
-        start = getattr(self._gateway, "start", None)
-        stop = getattr(self._gateway, "stop", None)
-        if callable(start):
-            try:
-                await start()
-            except BaseException:
-                # start() may have acquired resources before failing: release them best-effort.
-                if callable(stop):
-                    try:
-                        await stop()
-                    except Exception:
-                        logger.exception("gateway stop after failed start also failed")
-                raise
-        if callable(stop):
-            stack.push_async_callback(stop)
