@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import enum
 import logging
 import signal
 import time
@@ -40,51 +41,82 @@ _PENDING_TRADES_MAX = 256
 _PENDING_QUOTES_MAX = 256
 
 
-_MAX_WAITER_DEPTH = 64  # bound on the chain of awaited Tasks followed by ``_wakeup_queued``
+_MAX_WAITER_DEPTH = 64  # bound on the chain of awaited Tasks followed by ``_inspect_waiters``
+_CANCELLING_RECHECK_S = 0.05  # how often a stop held back by a cancelling child is retried
 _MISSING = object()
+# plain Futures, which end a waiter chain (CPython has a C and a pure-Python implementation)
+_FUTURE_TYPES: tuple[type[asyncio.Future[Any]], ...] = (
+    asyncio.Future,
+    getattr(asyncio.futures, "_PyFuture", asyncio.Future),
+)
 
 
-async def _wait_absorbing(task: asyncio.Future[Any]) -> bool:
-    """Wait until ``task`` is done; True if the caller was cancelled meanwhile.
+async def _wait_absorbing(task: asyncio.Future[Any]) -> asyncio.CancelledError | None:
+    """Wait until ``task`` is done; return the caller's CancelledError if it was cancelled.
 
     A cancellation of the caller is not forwarded to ``task`` (which could absorb it or be
-    interrupted mid-cleanup): it is recorded and the wait goes on.
+    interrupted mid-cleanup): the first one is kept (with its reason) and the wait goes on.
     """
-    caller_cancelled = False
+    caller_cancel: asyncio.CancelledError | None = None
     while not task.done():
         try:
             await asyncio.wait((task,))
-        except asyncio.CancelledError:
-            caller_cancelled = True
-    return caller_cancelled
+        except asyncio.CancelledError as exc:
+            caller_cancel = caller_cancel or exc
+    return caller_cancel
 
 
 async def _cancel_and_wait(task: asyncio.Future[Any]) -> None:
     """Cancel ``task`` and wait until it is done, then raise a caller cancellation, if any."""
     task.cancel()
-    if await _wait_absorbing(task):
-        raise asyncio.CancelledError
+    caller_cancel = await _wait_absorbing(task)
+    if caller_cancel is not None:
+        raise caller_cancel
 
 
-def _wakeup_queued(task: asyncio.Task[Any]) -> bool | None:
-    """True if ``task`` is suspended on a Future that has already completed.
+class _Waiters(enum.Enum):
+    """How a ``cancel()`` of a Task would land, as seen by ``_inspect_waiters``."""
 
-    Its wakeup is then queued, and a ``task.cancel()`` now would make asyncio throw
-    CancelledError at that await instead of delivering the Future's result or error (the Task's
-    ``_must_cancel``). The chain of awaited Tasks is followed, since cancelling a Task forwards
-    to the Task it awaits. None when ``task`` does not expose ``_fut_waiter`` (CPython's C and
-    Python Tasks both do).
+    CLEAR = "clear"  # at a pending plain Future (or no await): nothing would be lost
+    QUEUED = "queued"  # a Future in the chain already completed: its wakeup is queued
+    UNKNOWN = "unknown"  # the chain could not be followed to its end
+
+
+def _inspect_waiters(task: asyncio.Task[Any]) -> _Waiters | asyncio.Future[Any]:
+    """Follow the chain of Futures ``task`` awaits (``_fut_waiter``) to see how a cancel lands.
+
+    Cancelling a Task forwards the cancel to the Future it awaits, and on through awaited Tasks.
+
+    - ``QUEUED``: a Future in the chain has already completed. Its wakeup is queued, and a
+      cancel now would make asyncio throw CancelledError at that await instead of delivering
+      the Future's result or error (the Task's ``_must_cancel``).
+    - A Task of the chain that is already cancelling (cancelled independently, maybe still
+      cleaning up) is returned: a second cancel would interrupt its cleanup and hide the
+      independent cancel, so its outcome must reach ``task`` first.
+    - ``UNKNOWN``: a Task without ``_fut_waiter``, an awaited object that is neither a Task
+      nor a plain Future, or a chain longer than ``_MAX_WAITER_DEPTH``.
+    - ``CLEAR``: the chain ends at a pending plain Future, or ``task`` awaits nothing.
+
+    Both CPython Task implementations (C and pure Python) expose ``_fut_waiter``.
     """
     waiter: Any = getattr(task, "_fut_waiter", _MISSING)
-    if waiter is _MISSING:
-        return None
     for _ in range(_MAX_WAITER_DEPTH):
         if waiter is None:
-            return False
+            return _Waiters.CLEAR
+        if waiter is _MISSING or not isinstance(waiter, _FUTURE_TYPES):
+            return _Waiters.UNKNOWN
         if waiter.done():
-            return True
-        waiter = getattr(waiter, "_fut_waiter", None) if isinstance(waiter, asyncio.Task) else None
-    return False
+            return _Waiters.QUEUED
+        nested = getattr(waiter, "_fut_waiter", _MISSING)
+        if nested is _MISSING:
+            return _Waiters.CLEAR  # a plain Future
+        cancelling = getattr(waiter, "cancelling", None)
+        if not callable(cancelling):
+            return _Waiters.UNKNOWN
+        if cancelling() > 0:
+            return waiter
+        waiter = nested
+    return _Waiters.UNKNOWN
 
 
 def _log_failure(task: asyncio.Future[Any]) -> None:
@@ -629,9 +661,11 @@ class Recorder:
         the cancel requests that arrived during it are compared with the stop cancels run() sent
         and the lifecycle has not consumed yet (``_stop_cancels``).
 
-        - Returned: the result is kept and passed to ``register`` (e.g. entered into the exit
-          stack) BEFORE a pending stop is honoured, so it is always released. Then a stop, or a
-          stop cancel the step absorbed (consumed with ``uncancel()``), raises ``_StopRequested``.
+        - Returned: a stop cancel the step absorbed is consumed at once (``uncancel()``), so the
+          registration that follows is classified on its own: a CancelledError out of it is a
+          stop only if a stop cancel arrives during it. The result is passed to ``register``
+          (e.g. entered into the exit stack) BEFORE a pending stop is honoured, so it is always
+          released. Then a stop raises ``_StopRequested``.
         - Raised an error: it propagates even with a stop pending; our cancel is consumed.
         - Raised CancelledError: it is our stop if at least one and at most ``_stop_cancels``
           cancels arrived (consumed, ``_StopRequested``). During run()'s own cancellation, or for
@@ -642,6 +676,10 @@ class Recorder:
         baseline = task.cancelling()
         try:
             result = await step()
+            if task.cancelling() > baseline:  # the step absorbed a cancel: account for it now
+                # ours: consumed, so the count is back at ``baseline`` and the stop (its event is
+                # set) is honoured after registering; not ours: left counted, so it still fails
+                self._consume_stop_cancel(task, baseline)
             if register is not None:
                 await register(result)
         except asyncio.CancelledError:
@@ -669,7 +707,7 @@ class Recorder:
         """After a step returned (its result registered): raise if the lifecycle must end."""
         if self._aborting:
             raise asyncio.CancelledError
-        if task.cancelling() > baseline:  # a cancel the step absorbed
+        if task.cancelling() > baseline:  # a cancel the step or registration absorbed
             if not self._consume_stop_cancel(task, baseline):
                 raise asyncio.CancelledError  # not ours: surfaces as a failure
             raise _StopRequested
@@ -699,10 +737,13 @@ class Recorder:
         A stop becomes ONE cancel of the lifecycle task (counted in ``_stop_cancels``), a caller
         cancellation of run() before that one cancel too (``_aborting``). Neither is sent while
         the lifecycle is tearing down, nor while it is suspended on an already-completed Future
-        (``_wakeup_queued``): asyncio would throw CancelledError there instead of delivering the
-        Future's result or error, so run() yields until the lifecycle has received it. Once a
-        cancel was sent or teardown began, run() only waits; a caller cancellation arriving then
-        is re-raised after the lifecycle ended. The lifecycle's outcome is always retrieved.
+        (``_inspect_waiters``): asyncio would throw CancelledError there instead of delivering
+        the Future's result or error, so run() yields until the lifecycle has received it. Nor
+        while a Task it awaits is already cancelling: run() waits for that Task's outcome to
+        reach the lifecycle (an independent cancel, so a failure) and only then sends the cancel,
+        if still needed. Once a cancel was sent or teardown began, run() only waits; a caller
+        cancellation arriving then is re-raised (the same CancelledError, so its reason is kept)
+        after the lifecycle ended. The lifecycle's outcome is always retrieved.
 
         Residual ambiguity: a Future still PENDING when the stop cancel is sent although its
         producer already finished, because the completion itself is queued
@@ -710,71 +751,91 @@ class Recorder:
         through a forwarding wrapper (``asyncio.shield``, a custom awaitable) that this check
         cannot see into. The gateway's await raises our CancelledError, the step is classified
         as the stop (a clean stop), and the producer's value or error is dropped inside the
-        gateway, which must release it on cancellation as for any asyncio cancellation. A Task
-        without ``_fut_waiter`` cannot be inspected at all: a stop that then interrupts startup
-        is reported as a failure (fail safe).
+        gateway, which must release it on cancellation as for any asyncio cancellation. A chain
+        that cannot be inspected to its end (a Task without ``_fut_waiter``, an opaque awaited
+        object, more than ``_MAX_WAITER_DEPTH`` nested Tasks): a stop that then interrupts
+        startup is reported as a failure (fail safe).
         """
         self._stop_cancels = 0
         self._stop_unverified = self._stop_interrupted = False
         self._aborting = self._tearing_down = False
         lifecycle = asyncio.create_task(self._lifecycle())
         stopper = asyncio.create_task(self.stop_event.wait())
-        caller_cancelled = False
+        caller_cancel: asyncio.CancelledError | None = None
         try:
-            caller_cancelled = await self._join(lifecycle, stopper)
+            caller_cancel = await self._join(lifecycle, stopper)
         finally:
             stopper.cancel()
             try:
-                caller_cancelled = await _wait_absorbing(stopper) or caller_cancelled
+                late_cancel = await _wait_absorbing(stopper)
+                caller_cancel = caller_cancel or late_cancel
             finally:
-                self._classify(lifecycle, caller_cancelled=caller_cancelled)
+                self._classify(lifecycle, caller_cancel=caller_cancel)
 
-    async def _join(self, lifecycle: asyncio.Task[None], stopper: asyncio.Task[bool]) -> bool:
-        """Wait for the lifecycle, cancelling it once for a stop or an abort; True if aborted."""
-        caller_cancelled = False
+    async def _join(
+        self, lifecycle: asyncio.Task[None], stopper: asyncio.Task[bool]
+    ) -> asyncio.CancelledError | None:
+        """Wait for the lifecycle, cancelling it once for a stop or an abort.
+
+        Returns the caller's first CancelledError, if run() was cancelled.
+        """
+        caller_cancel: asyncio.CancelledError | None = None
         try:
             await asyncio.wait((lifecycle, stopper), return_when=asyncio.FIRST_COMPLETED)
-        except asyncio.CancelledError:
-            caller_cancelled = True
+        except asyncio.CancelledError as exc:
+            caller_cancel = exc
         to_send = True  # the stop (or abort) cancel is still to be sent
         while not lifecycle.done():
-            if to_send and (
-                self._tearing_down or self._try_cancel(lifecycle, abort=caller_cancelled)
-            ):
-                to_send = False
+            hold: Awaitable[object] | None = None  # what to await before trying again
+            if to_send and not self._tearing_down:
+                hold = self._try_cancel(lifecycle, abort=caller_cancel is not None)
+            to_send = hold is not None
             try:
-                if to_send:
-                    await asyncio.sleep(0)  # the lifecycle's queued wakeup runs first
-                else:
-                    await asyncio.wait((lifecycle,))
-            except asyncio.CancelledError:
-                caller_cancelled = True
-        return caller_cancelled
+                await (hold if hold is not None else asyncio.wait((lifecycle,)))
+            except asyncio.CancelledError as exc:
+                caller_cancel = caller_cancel or exc
+        return caller_cancel
 
-    def _try_cancel(self, lifecycle: asyncio.Task[None], *, abort: bool) -> bool:
-        """Cancel the lifecycle for an abort or a stop unless its wakeup is queued; True if sent."""
-        queued = _wakeup_queued(lifecycle)
-        if queued:
-            return False
+    def _try_cancel(
+        self, lifecycle: asyncio.Task[None], *, abort: bool
+    ) -> Awaitable[object] | None:
+        """Cancel the lifecycle for an abort or a stop, unless that must wait; None if sent.
+
+        Otherwise return what to await before trying again: one loop iteration when a wakeup is
+        queued (the lifecycle runs first), or an already-cancelling Task's outcome.
+        """
+        found = _inspect_waiters(lifecycle)
+        if found is _Waiters.QUEUED:
+            return asyncio.sleep(0)
+        if not isinstance(found, _Waiters):  # a cancelling Task: let its outcome arrive first
+            # rechecked periodically too, in case it uncancels and keeps running
+            return asyncio.wait(
+                (lifecycle, found),
+                timeout=_CANCELLING_RECHECK_S,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
         if abort:
             self._aborting = True
         else:
             self._stop_cancels += 1
-            self._stop_unverified = queued is None
+            self._stop_unverified = found is _Waiters.UNKNOWN
         lifecycle.cancel()
-        return True
+        return None
 
-    def _classify(self, lifecycle: asyncio.Task[None], *, caller_cancelled: bool) -> None:
+    def _classify(
+        self, lifecycle: asyncio.Task[None], *, caller_cancel: asyncio.CancelledError | None
+    ) -> None:
         """Turn the ended lifecycle into run()'s outcome, always retrieving it.
 
         A clean return (a stop included) is success, an error is re-raised, and a CancelledError
-        is run()'s own cancellation if the caller cancelled run(), otherwise a failure.
+        is run()'s own cancellation if the caller cancelled run() (re-raised as caught, with its
+        reason), otherwise a failure.
         """
         if not lifecycle.done():  # no cov - supervision interrupted by a non-cancel BaseException
             return
-        if caller_cancelled:
+        if caller_cancel is not None:
             _log_failure(lifecycle)
-            raise asyncio.CancelledError
+            raise caller_cancel
         if lifecycle.cancelled():
             self._fail("the recorder lifecycle was cancelled other than by a stop request")
             return

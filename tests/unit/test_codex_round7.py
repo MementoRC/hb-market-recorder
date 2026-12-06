@@ -334,7 +334,9 @@ async def test_cli_signal_after_factory_before_recording_stops_gateway(
 async def test_unverifiable_stop_interrupting_startup_fails_safe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(recorder_mod, "_wakeup_queued", lambda task: None)
+    monkeypatch.setattr(
+        recorder_mod, "_inspect_waiters", lambda task: recorder_mod._Waiters.UNKNOWN
+    )
 
     class HangingStart(LifecycleGateway):
         async def start(self) -> None:
