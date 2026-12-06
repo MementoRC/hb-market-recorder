@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main, development]
+  pull_request:
+    branches: [main, development]
+  # Lets pixi-lock-refresh.yml start CI on its bot branch (github.token can't trigger push/PR runs)
+  workflow_dispatch:
+
+# Cancel in-progress CI runs for the same ref/branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Deny all permissions by default; each job requests only what it needs.
+permissions: {}
+
+jobs:
+  ci:
+    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-ci.yml@eb6a0d101f81aad634dde62f96423d166f323ff6 # v5.3.0
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+      id-token: write
+    secrets: inherit
+    with:
+      pixi-environment: "ci"
+      python-versions: '["3.12"]'
+      os-matrix: '["ubuntu-latest"]'
+      enable-performance: false
+      enable-hygiene-check: true
+      codeql: true
+      editable-install: true
+      package-path: "."
+      allowed-licenses: "MIT, Apache-2.0, BSD-3-Clause, BSD-2-Clause, ISC, PSF-2.0, LGPL-3.0"
+      pip-policy-check: "enforce"
+
+  ci-success:
+    name: "CI Success"
+    runs-on: ubuntu-latest
+    permissions: {}
+    needs: [ci]
+    if: always()
+    steps:
+      - name: Check CI status
+        env:
+          CI_RESULT: ${{ needs.ci.result }}
+        run: |
+          if [ "$CI_RESULT" != "success" ]; then
+            echo "CI failed"
+            exit 1
+          fi
+          echo "CI passed"
