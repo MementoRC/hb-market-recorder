@@ -149,7 +149,39 @@ jobs:
 
           # A promotion without a version bump releases nothing. An API error fails
           # closed. Exits before tag_ok is written, so relabel and dispatch are skipped.
-          prev_version=$(manifest_version "$BEFORE")
+          # First promotion: the previous main tip predates release-please and has no
+          # manifest (a confirmed 404; any other error fails closed). That is a bootstrap
+          # only if no v* tag exists, or the only one is this run's tag already on
+          # $TARGET (a rerun); "none" counts as a bump.
+          if gh api -H "$raw" "repos/$GH_REPO/contents/.release-please-manifest.json?ref=$BEFORE" >/dev/null 2>"$err"; then
+            prev_version=$(manifest_version "$BEFORE")
+          elif grep -Eq '\(HTTP 404\)$' "$err"; then
+            vtags=$(gh api --paginate "repos/$GH_REPO/tags" --jq '.[].name | select(test("^v[0-9]"))')
+            if [ -n "$vtags" ] && { [ "$vtags" != "$tag" ] || [ "$tag_sha" != "$TARGET" ]; }; then
+              echo "::error::no manifest at $BEFORE but v* tags exist besides $tag on $TARGET; not a bootstrap, refusing to tag"
+              exit 1
+            fi
+            about_path=$(gh api -H "$raw" "repos/$GH_REPO/contents/.release-please-config.json?ref=$SHA" \
+              | jq -er '[.packages["."]["extra-files"][]? | (if type == "object" then .path else . end) | select(type == "string" and test("(^|/)__about__\\.py$"))] | if length == 1 then .[0] else empty end') \
+              || { echo "::error::bootstrap: expected exactly one __about__.py in packages[\".\"] extra-files at $SHA"; exit 1; }
+            about_file=$(gh api -H "$raw" "repos/$GH_REPO/contents/$about_path?ref=$SHA")
+            about_lines=$(tr -d '\r' <<<"$about_file" | grep -E '^__version__ = "[^"]+"[[:space:]]*(#.*)?$' || true)
+            if [ -z "$about_lines" ] || [ "$(wc -l <<<"$about_lines")" != "1" ]; then
+              echo "::error::bootstrap: $about_path at $SHA must contain exactly one __version__ = \"X\" line"
+              exit 1
+            fi
+            about_version=$(sed -E 's/^__version__ = "([^"]+)".*/\1/' <<<"$about_lines")
+            if ! grep -Pq "$semver" <<<"$about_version" || [ "$about_version" != "$version" ]; then
+              echo "::error::bootstrap: __version__ '$about_version' in $about_path is not valid semver or differs from manifest version $version at $SHA"
+              exit 1
+            fi
+            echo "::notice::bootstrap first promotion (no manifest at $BEFORE, no v* tags): $about_path at $SHA gives $version"
+            prev_version="none"
+          else
+            cat "$err" >&2
+            echo "::error::could not read the manifest at $BEFORE (not a 404); refusing to tag"
+            exit 1
+          fi
           if [ "$prev_version" = "$version" ]; then
             if [ -n "$tag_sha" ]; then
               echo "::notice::no version bump since previous main tip; $tag already tagged, nothing to do"
