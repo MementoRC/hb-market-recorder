@@ -11,6 +11,8 @@ jobs:
       contents: write
       pull-requests: write
     uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-dependabot-auto-merge.yml@f89349048c65561635b692fb3c3bbb547a95a62f # v5.4.0
+    with:
+      require-app-token: true
     secrets:
       APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
