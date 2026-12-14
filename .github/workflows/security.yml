@@ -11,7 +11,7 @@ permissions:
   contents: read
 jobs:
   security:
-    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-security.yml@f89349048c65561635b692fb3c3bbb547a95a62f # v5.4.0
+    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-security.yml@da66bc8b6676aaf1da0ece0087d2bd15fb5d87ee # v5.5.0
     with:
       # v5: reusable-ci owns CodeQL on push/PR; keep the weekly/manual CodeQL scan here.
       codeql: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
