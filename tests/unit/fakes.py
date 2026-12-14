@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -9,10 +11,32 @@ from decimal import Decimal
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+import pytest
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
+    from pathlib import Path
 
 D = Decimal
+
+# errors meaning "this host cannot create symlinks", not "the test setup is broken"
+_NO_SYMLINK_ERRNOS = {errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP}
+_ERROR_PRIVILEGE_NOT_HELD = 1314  # Windows: symlink creation needs a privilege
+
+
+def symlink_or_skip(link: Path, target: Path) -> None:
+    """Create a directory symlink; skip only when the host lacks the capability or privilege."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except NotImplementedError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    except OSError as exc:
+        if (
+            exc.errno in _NO_SYMLINK_ERRNOS
+            or getattr(exc, "winerror", None) == _ERROR_PRIVILEGE_NOT_HELD
+        ):
+            pytest.skip(f"symlinks unavailable: {exc}")
+        raise
 
 
 class Side(Enum):

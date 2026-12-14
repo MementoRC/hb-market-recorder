@@ -254,7 +254,7 @@ async def test_run_stops_on_event_and_closes_writers(tmp_path: Path) -> None:
 async def test_run_sigterm_handler_stops(tmp_path: Path) -> None:
     gw = FakeGateway()
     rec = make(tmp_path, gateway=gw)
-    task = asyncio.create_task(rec.run())
+    task = asyncio.create_task(rec.run(install_signals=True))
     await wait_subscribed(gw, 2)
     gw.book_cbs[PAIR](quote("99", "101"))
     os.kill(os.getpid(), signal.SIGTERM)

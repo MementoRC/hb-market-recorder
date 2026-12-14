@@ -35,6 +35,9 @@ class L1Book:
         self._last: TopOfBook | None = None
         self._awaiting_snapshot = False
         self._dropped = 0
+        # bumped on every reset that needs a fresh quote (snapshot, gap, a side going empty):
+        # tops from different generations are never the same quote
+        self.generation = 0
 
     @staticmethod
     def _parse_side(
@@ -68,7 +71,9 @@ class L1Book:
         either is always emitted.
 
         A gap carried by a bare delta (``gap_before`` without ``is_snapshot``) empties the book and
-        pauses quoting: deltas are dropped until the next snapshot rebuilds the book.
+        pauses quoting: deltas are dropped until the next snapshot rebuilds the book. Every gap
+        starts a new ``generation``, as does every applied snapshot and every update that leaves a
+        side empty.
         """
         if update.is_snapshot:
             # parse first: a malformed snapshot must leave the book exactly as it was
@@ -110,6 +115,7 @@ class L1Book:
         self._apply_side(self._asks, asks)
         if not self._bids or not self._asks:
             self._last = None
+            self.generation += 1
             return None
         bid = max(self._bids)
         ask = min(self._asks)
@@ -117,13 +123,19 @@ class L1Book:
         return None if top == self._last else top
 
     def _clear(self) -> None:
+        """Reset the book (snapshot or gap); the next top is a new observation."""
         self._bids.clear()
         self._asks.clear()
         self._last = None
+        self.generation += 1
 
     def mark_emitted(self, top: TopOfBook) -> None:
         """Record that ``top`` was written."""
         self._last = top
+
+    def forget_emitted(self) -> None:
+        """Forget the last emitted top (its successor failed to land), so the next quote emits."""
+        self._last = None
 
     def apply(self, update: OrderBookUpdateLike) -> TopOfBook | None:
         """``candidate`` + ``mark_emitted`` in one step (for callers that cannot fail to emit)."""

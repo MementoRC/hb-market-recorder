@@ -170,7 +170,9 @@ def test_failed_write_does_not_consume_seq_or_suppress_next_quote(
     with monkeypatch.context() as m:
         m.setattr(TapeWriter, "write", boom)
         rec.on_orderbook(PAIR, snap())
-    rec.on_orderbook(PAIR, snap())  # same top: emitted because the first never landed
+    # same top via a delta (a fresh snapshot would be a new observation): the queued first
+    # quote is emitted because it never landed
+    rec.on_orderbook(PAIR, Update(bids=[(D("99"), D("1"))]))
     rec.on_orderbook(PAIR, Update(bids=[(D("99"), D("1"))]))  # now suppressed
     rec.close_writers()
     records = [r for p in rec.written_paths[PAIR] for r in TapeReader(p)]

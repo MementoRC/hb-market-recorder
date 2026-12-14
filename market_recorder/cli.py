@@ -9,17 +9,17 @@ import inspect
 import logging
 import math
 import sys
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from market_recorder.__about__ import __version__
-from market_recorder.recorder import Recorder
+from market_recorder.recorder import Recorder, install_stop_signals
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from market_recorder.gateway import MarketDataGatewayLike
-
 
 MAX_INTERVAL_S = 86_400  # upper bound for --stall-timeout / --rotate-interval (1 day)
 
@@ -97,10 +97,23 @@ def parse_pairs(raw: str) -> list[str]:
 
 
 async def _build_gateway(factory: Callable[[], Any]) -> MarketDataGatewayLike:
+    """Call ``factory`` (sync or awaitable) and check the gateway it returns.
+
+    A CancelledError with no cancel request on the current task is the factory's own (e.g. an
+    inner Future cancelled by someone else): a FactoryError. A cancel of the task (the recorder's
+    stop, or the caller) propagates for the recorder to classify.
+    """
+    task = asyncio.current_task()
+    baseline = task.cancelling() if task is not None else 0
     try:
         gateway = factory()
         if inspect.isawaitable(gateway):
             gateway = await gateway
+    except asyncio.CancelledError:
+        if task is not None and task.cancelling() > baseline:
+            raise
+        msg = "gateway factory was cancelled"
+        raise FactoryError(msg) from None
     except Exception as exc:
         msg = f"gateway factory failed: {exc}"
         raise FactoryError(msg) from exc
@@ -111,19 +124,45 @@ async def _build_gateway(factory: Callable[[], Any]) -> MarketDataGatewayLike:
     return gateway  # type: ignore[no-any-return]
 
 
+class _SignalStop:
+    """SIGTERM/SIGINT handler for the whole CLI run: remembers the signal and stops the recorder."""
+
+    def __init__(self, recorder: Recorder) -> None:
+        self.signalled = False
+        self._recorder = recorder
+
+    def __call__(self) -> None:
+        self.signalled = True
+        self._recorder.request_stop()
+
+
 async def _record(args: argparse.Namespace, factory: Callable[[], Any], pairs: list[str]) -> int:
-    gateway = await _build_gateway(factory)
+    """Record until a signal; 0 only for a signal-owned stop, any other ending raises.
+
+    The recorder awaits the factory inside its lifecycle task, the task that also starts,
+    records and stops the gateway, so nothing the factory opened is left to another task and a
+    signal at any point (factory included) is a recorder stop.
+    """
     recorder = Recorder(
-        gateway,
+        None,
         args.venue,
         pairs,
         args.out_dir,
+        gateway_factory=partial(_build_gateway, factory),
         gzip_enabled=args.gzip,
         max_bytes=args.max_bytes,
         rotate_interval_s=args.rotate_interval,
         stall_timeout_s=args.stall_timeout,
     )
-    await recorder.run()
+    stop = _SignalStop(recorder)
+    restore_signals = install_stop_signals(asyncio.get_running_loop(), stop)
+    try:
+        await recorder.run()
+    finally:
+        restore_signals()
+    if not stop.signalled:
+        msg = "recording ended without a stop signal"
+        raise RuntimeError(msg)
     return 0
 
 
