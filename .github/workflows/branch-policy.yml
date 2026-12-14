@@ -1,0 +1,38 @@
+# .github/workflows/branch-policy.yml
+name: Branch Policy
+
+# Fork PRs can edit this workflow; mitigated by the repo setting 'Require approval
+# for fork pull request workflows from all outside collaborators' and owner-only
+# merges to main.
+# pull_request_target is deliberately not used: GitHub's default policy blocks it
+# on public repos.
+# Separate from ci.yml so that `edited` (a PR retargeted to main) re-runs only this
+# check, and so the trigger filters to PRs targeting main (no "skipped" result,
+# which GitHub treats as passing, on PRs to development).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  branch-policy:
+    name: "Branch Policy"
+    runs-on: ubuntu-latest
+    env:
+      # Capture untrusted ref into environment variable before use in shell
+      HEAD_REF: ${{ github.head_ref }}
+      HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      BASE_REPO: ${{ github.repository }}
+    steps:
+      - name: Check source branch
+        run: |
+          set -euo pipefail
+          if [ "$HEAD_REF" != "development" ] || [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            echo "PRs to main must come from the development branch of this repository"
+            echo "   Source: $HEAD_REPO:$HEAD_REF"
+            echo "   Expected: $BASE_REPO:development"
+            exit 1
+          fi
+          echo "PR from development to main - allowed"
