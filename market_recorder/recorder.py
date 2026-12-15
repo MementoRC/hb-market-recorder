@@ -7,6 +7,7 @@ import enum
 import logging
 import signal
 import time
+import uuid
 from collections import deque
 from contextlib import AsyncExitStack
 from functools import partial
@@ -16,7 +17,7 @@ from data_type_primitives import TradeType
 from data_type_primitives.tape import QuoteRecord, TradeRecord, seconds_to_ns
 
 from market_recorder.book import L1Book
-from market_recorder.writer import RotatingTapeWriter, sanitize
+from market_recorder.writer import RotatingTapeWriter, sanitize, validate_session_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -313,6 +314,7 @@ class Recorder:
         max_write_failures: int = 5,
         clock_ns: Callable[[], int] = time.time_ns,
         monotonic_ns: Callable[[], int] = time.monotonic_ns,
+        session_id: str | None = None,
     ) -> None:
         if (gateway is None) == (gateway_factory is None):
             msg = "pass exactly one of gateway and gateway_factory"
@@ -332,6 +334,9 @@ class Recorder:
             else min(max(stall_timeout_s / 4, 0.05), 5.0)
         )
         self._last_event_ns = monotonic_ns()
+        self._session_id: str = (
+            uuid.uuid4().hex if session_id is None else validate_session_id(session_id)
+        )
         self.failure: str | None = None
         self._states = {
             pair: _PairState(
@@ -345,6 +350,7 @@ class Recorder:
                     rotate_interval_s=rotate_interval_s,
                     clock_ns=clock_ns,
                     monotonic_ns=monotonic_ns,
+                    session_id=self._session_id,
                 ),
             )
             for pair in self._pairs
@@ -357,6 +363,11 @@ class Recorder:
         self._stop_interrupted = False  # the lifecycle consumed a stop cancel (it interrupted)
         self._aborting = False  # run() itself is being cancelled and cancelled the lifecycle
         self._tearing_down = False  # the lifecycle task is releasing what it acquired
+
+    @property
+    def session_id(self) -> str:
+        """Id stamped into the header of every tape this recorder writes."""
+        return self._session_id
 
     @property
     def written_paths(self) -> dict[str, list[Path]]:
@@ -644,7 +655,9 @@ class Recorder:
                 await self._acquire(
                     partial(subscribe, pair, partial(callback, pair)), stack.enter_async_context
                 )
-        logger.info("recording %s %s", self._venue, ",".join(self._pairs))
+        logger.info(
+            "recording %s %s (session %s)", self._venue, ",".join(self._pairs), self._session_id
+        )
         self._last_event_ns = self._mono_ns()
         if self._stall_ns > 0:
             self._watchdog = asyncio.create_task(self._watch_stall())
