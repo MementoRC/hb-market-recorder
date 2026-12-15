@@ -40,6 +40,16 @@ L2 domain package under ADR 0001:
 - Run one recorder instance per --out-dir (writers are not shared across processes).
 - Python and conda-forge only.
 
+## Tape header
+
+Every tape's header carries `extra["session_id"]`. It is stable across file rotation within one
+recorder process. For the generated default (a random UUID4 hex) it is new on every process start
+and distinct for concurrent recorders. A caller that injects `session_id` (a library use; the CLI
+never does) is responsible for its uniqueness; the injected format is ASCII `[A-Za-z0-9_-]`,
+1-64 chars. Replay should
+treat a change of `session_id` for a (venue, pair) as a recorder restart (reset the book; `seq`
+restarts), and treat a missing key (tapes from 0.1.1 and earlier) as unknown.
+
 ## Development
 
 ```bash
