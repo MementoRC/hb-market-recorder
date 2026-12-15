@@ -7,6 +7,7 @@ import enum
 import logging
 import signal
 import time
+import uuid
 from collections import deque
 from contextlib import AsyncExitStack
 from functools import partial
@@ -242,6 +243,18 @@ def _reject_colliding_pairs(pairs: list[str]) -> None:
             raise ValueError(msg)
 
 
+def _validate_session_id(value: str) -> str:
+    """Return ``value`` if it is a non-empty string without whitespace or control chars."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(ch.isspace() or not ch.isprintable() for ch in value)
+    ):
+        msg = "session_id must be a non-empty string without whitespace or control characters"
+        raise ValueError(msg)
+    return value
+
+
 class RecorderFailure(Exception):  # noqa: N818 - a failure outcome, not an error class
     """The recorder stopped because it could not keep recording (write failures or a stall)."""
 
@@ -313,6 +326,7 @@ class Recorder:
         max_write_failures: int = 5,
         clock_ns: Callable[[], int] = time.time_ns,
         monotonic_ns: Callable[[], int] = time.monotonic_ns,
+        session_id: str | None = None,
     ) -> None:
         if (gateway is None) == (gateway_factory is None):
             msg = "pass exactly one of gateway and gateway_factory"
@@ -332,6 +346,9 @@ class Recorder:
             else min(max(stall_timeout_s / 4, 0.05), 5.0)
         )
         self._last_event_ns = monotonic_ns()
+        self._session_id = _validate_session_id(session_id) if session_id is not None else None
+        if self._session_id is None:
+            self._session_id = uuid.uuid4().hex
         self.failure: str | None = None
         self._states = {
             pair: _PairState(
@@ -345,6 +362,7 @@ class Recorder:
                     rotate_interval_s=rotate_interval_s,
                     clock_ns=clock_ns,
                     monotonic_ns=monotonic_ns,
+                    session_id=self._session_id,
                 ),
             )
             for pair in self._pairs
@@ -357,6 +375,11 @@ class Recorder:
         self._stop_interrupted = False  # the lifecycle consumed a stop cancel (it interrupted)
         self._aborting = False  # run() itself is being cancelled and cancelled the lifecycle
         self._tearing_down = False  # the lifecycle task is releasing what it acquired
+
+    @property
+    def session_id(self) -> str:
+        """Id stamped into the header of every tape this recorder writes."""
+        return cast("str", self._session_id)
 
     @property
     def written_paths(self) -> dict[str, list[Path]]:
@@ -644,7 +667,9 @@ class Recorder:
                 await self._acquire(
                     partial(subscribe, pair, partial(callback, pair)), stack.enter_async_context
                 )
-        logger.info("recording %s %s", self._venue, ",".join(self._pairs))
+        logger.info(
+            "recording %s %s (session %s)", self._venue, ",".join(self._pairs), self._session_id
+        )
         self._last_event_ns = self._mono_ns()
         if self._stall_ns > 0:
             self._watchdog = asyncio.create_task(self._watch_stall())
