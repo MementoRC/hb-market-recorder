@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import logging
+import re
 import signal
 import time
 import uuid
@@ -243,14 +244,13 @@ def _reject_colliding_pairs(pairs: list[str]) -> None:
             raise ValueError(msg)
 
 
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
 def _validate_session_id(value: str) -> str:
-    """Return ``value`` if it is a non-empty string without whitespace or control chars."""
-    if (
-        not isinstance(value, str)
-        or not value
-        or any(ch.isspace() or not ch.isprintable() for ch in value)
-    ):
-        msg = "session_id must be a non-empty string without whitespace or control characters"
+    """Return ``value`` if it is an exact ``str`` of 1-64 ASCII ``[A-Za-z0-9_-]`` characters."""
+    if type(value) is not str or _SESSION_ID_RE.fullmatch(value) is None:
+        msg = "session_id must be a plain str of 1-64 ASCII characters from [A-Za-z0-9_-]"
         raise ValueError(msg)
     return value
 
@@ -346,9 +346,9 @@ class Recorder:
             else min(max(stall_timeout_s / 4, 0.05), 5.0)
         )
         self._last_event_ns = monotonic_ns()
-        self._session_id = _validate_session_id(session_id) if session_id is not None else None
-        if self._session_id is None:
-            self._session_id = uuid.uuid4().hex
+        self._session_id: str = (
+            uuid.uuid4().hex if session_id is None else _validate_session_id(session_id)
+        )
         self.failure: str | None = None
         self._states = {
             pair: _PairState(
@@ -379,7 +379,7 @@ class Recorder:
     @property
     def session_id(self) -> str:
         """Id stamped into the header of every tape this recorder writes."""
-        return cast("str", self._session_id)
+        return self._session_id
 
     @property
     def written_paths(self) -> dict[str, list[Path]]:

@@ -43,7 +43,10 @@ L2 domain package under ADR 0001:
 ## Tape header
 
 Every tape's header carries `extra["session_id"]`. It is stable across file rotation within one
-recorder process, new on every process start, and distinct for concurrent recorders. Replay should
+recorder process. For the generated default (a random UUID4 hex) it is new on every process start
+and distinct for concurrent recorders. A caller that injects `session_id` (a library use; the CLI
+never does) is responsible for its uniqueness; the injected format is ASCII `[A-Za-z0-9_-]`,
+1-64 chars. Replay should
 treat a change of `session_id` for a (venue, pair) as a recorder restart (reset the book; `seq`
 restarts), and treat a missing key (tapes from 0.1.1 and earlier) as unknown.
 
