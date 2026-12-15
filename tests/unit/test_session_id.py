@@ -1,6 +1,7 @@
 import re
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from data_type_primitives.tape import TapeReader
@@ -79,9 +80,19 @@ def test_header_session_id_on_both_open_paths(
     if pinned and not writer_mod.PINNED_OPEN:
         pytest.skip("pinned directory open unsupported on this platform")
     monkeypatch.setattr(writer_mod, "PINNED_OPEN", pinned)
+    calls: list[str] = []
+    for method in ("_open_pinned", "_fresh_path"):
+        original = getattr(RotatingTapeWriter, method)
+
+        def spy(self: RotatingTapeWriter, *a: object, _o: Any = original, _m: str = method) -> Any:
+            calls.append(_m)
+            return _o(self, *a)
+
+        monkeypatch.setattr(RotatingTapeWriter, method, spy)
     rec = make(tmp_path, session_id="sid-open-path")
     rec.on_orderbook(PAIR, quote("99", "101"))
     rec.close_writers()
+    assert calls == ["_open_pinned" if pinned else "_fresh_path"]
     (path,) = rec.written_paths[PAIR]
     assert TapeReader(path).header.extra[SESSION_ID_KEY] == "sid-open-path"
 
@@ -93,8 +104,16 @@ def test_separate_out_dirs_persist_different_ids(tmp_path: Path) -> None:
         rec.on_orderbook(PAIR, quote("99", "101"))
         rec.close_writers()
         (path,) = rec.written_paths[PAIR]
-        ids.append(TapeReader(path).header.extra[SESSION_ID_KEY])
+        header_id = TapeReader(path).header.extra[SESSION_ID_KEY]
+        assert header_id == rec.session_id
+        ids.append(header_id)
     assert ids[0] != ids[1]
+
+
+@pytest.mark.parametrize("bad", ["", " ", "\ud800", "a" * 65])
+def test_writer_rejects_invalid_session_id(tmp_path: Path, bad: str) -> None:
+    with pytest.raises(ValueError, match="session_id"):
+        RotatingTapeWriter(tmp_path, "kraken", PAIR, clock_ns=Clock(T0), session_id=bad)
 
 
 class _StrSub(str):

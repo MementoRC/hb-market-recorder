@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 RECORDER_ID = f"hb-market-recorder {__version__}"
 SESSION_ID_KEY = "session_id"
 _UNSAFE = re.compile(r"[^A-Za-z0-9_.-]")
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _FD_DIR = Path("/proc/self/fd")
 
 
@@ -69,6 +70,14 @@ def sanitize(name: str) -> str:
     return cleaned or "_"
 
 
+def validate_session_id(value: str) -> str:
+    """Return ``value`` if it is an exact ``str`` of 1-64 ASCII ``[A-Za-z0-9_-]`` characters."""
+    if type(value) is not str or _SESSION_ID_RE.fullmatch(value) is None:
+        msg = "session_id must be a plain str of 1-64 ASCII characters from [A-Za-z0-9_-]"
+        raise ValueError(msg)
+    return value
+
+
 def _utc(ns: int) -> datetime:
     return datetime.fromtimestamp(ns / 1_000_000_000, tz=UTC)
 
@@ -98,7 +107,7 @@ class RotatingTapeWriter:
         monotonic_ns: Callable[[], int] = time.monotonic_ns,
         session_id: str | None = None,
     ) -> None:
-        self._session_id = session_id
+        self._session_id = None if session_id is None else validate_session_id(session_id)
         self._rotate_ns = int(rotate_interval_s * 1_000_000_000)
         self._mono_ns = monotonic_ns
         self._opened_mono_ns = 0
