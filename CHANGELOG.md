@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.2](https://github.com/MementoRC/hb-market-recorder/compare/v0.1.1...v0.1.2) (2026-12-15)
+
+
+### Features
+
+* **tape:** stamp a recorder session id in every tape header ([#24](https://github.com/MementoRC/hb-market-recorder/issues/24)) ([773dd17](https://github.com/MementoRC/hb-market-recorder/commit/773dd174e0b1d5000d3a16e1979ca25ed37efced))
+
+
+### Bug Fixes
+
+* **tape:** validate session ids in RotatingTapeWriter too (codex review round 2) ([#26](https://github.com/MementoRC/hb-market-recorder/issues/26)) ([a0d35e7](https://github.com/MementoRC/hb-market-recorder/commit/a0d35e7353ce2ef4d6cc59f26c07b6e868fbc88f))
+
 ## [0.1.1](https://github.com/MementoRC/hb-market-recorder/compare/v0.1.0...v0.1.1) (2026-12-04)
 
 
