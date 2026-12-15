@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import enum
 import logging
-import re
 import signal
 import time
 import uuid
@@ -18,7 +17,7 @@ from data_type_primitives import TradeType
 from data_type_primitives.tape import QuoteRecord, TradeRecord, seconds_to_ns
 
 from market_recorder.book import L1Book
-from market_recorder.writer import RotatingTapeWriter, sanitize
+from market_recorder.writer import RotatingTapeWriter, sanitize, validate_session_id
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -244,17 +243,6 @@ def _reject_colliding_pairs(pairs: list[str]) -> None:
             raise ValueError(msg)
 
 
-_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-
-
-def _validate_session_id(value: str) -> str:
-    """Return ``value`` if it is an exact ``str`` of 1-64 ASCII ``[A-Za-z0-9_-]`` characters."""
-    if type(value) is not str or _SESSION_ID_RE.fullmatch(value) is None:
-        msg = "session_id must be a plain str of 1-64 ASCII characters from [A-Za-z0-9_-]"
-        raise ValueError(msg)
-    return value
-
-
 class RecorderFailure(Exception):  # noqa: N818 - a failure outcome, not an error class
     """The recorder stopped because it could not keep recording (write failures or a stall)."""
 
@@ -347,7 +335,7 @@ class Recorder:
         )
         self._last_event_ns = monotonic_ns()
         self._session_id: str = (
-            uuid.uuid4().hex if session_id is None else _validate_session_id(session_id)
+            uuid.uuid4().hex if session_id is None else validate_session_id(session_id)
         )
         self.failure: str | None = None
         self._states = {

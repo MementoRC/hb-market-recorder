@@ -42,11 +42,13 @@ L2 domain package under ADR 0001:
 
 ## Tape header
 
-Every tape's header carries `extra["session_id"]`. It is stable across file rotation within one
-recorder process. For the generated default (a random UUID4 hex) it is new on every process start
-and distinct for concurrent recorders. A caller that injects `session_id` (a library use; the CLI
-never does) is responsible for its uniqueness; the injected format is ASCII `[A-Za-z0-9_-]`,
-1-64 chars. Replay should
+Every tape written by a `Recorder` carries `extra["session_id"]` in its header. The id lives per
+`Recorder` instance and is stable across file rotation within it. The CLI creates one `Recorder`
+per process run, so the generated default (a random UUID4 hex) is new on every start and distinct
+for concurrent recorders. A caller that injects `session_id` (a library use; the CLI never does)
+is responsible for its uniqueness; the injected format is ASCII `[A-Za-z0-9_-]`, 1-64 chars. A
+bare `RotatingTapeWriter` writes the id only when one is given, and validates it the same way.
+Replay should
 treat a change of `session_id` for a (venue, pair) as a recorder restart (reset the book; `seq`
 restarts), and treat a missing key (tapes from 0.1.1 and earlier) as unknown.
 
